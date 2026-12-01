@@ -1,0 +1,36 @@
+# Citation metadata for Refusectomy. GitHub reads this file to render the "Cite this
+# repository" button. tests/test_metadata.py fails the suite if `version:` drifts from
+# refusectomy.__version__.
+cff-version: 1.2.0
+title: 'Refusectomy: find, explain and live-monitor model refusals in CLI coding agents'
+message: >-
+  If you use Refusectomy in work you publish, please cite it using the metadata below.
+type: software
+authors:
+  - family-names: Cocioba
+    given-names: Sebastian
+    affiliation: Binomica Labs
+    orcid: https://orcid.org/0000-0002-6821-2996
+repository-code: https://github.com/Binomica-Labs/refusectomy
+repository-artifact: https://pypi.org/project/refusectomy/
+license: MIT
+version: 0.2.0
+date-released: '2026-12-01'
+abstract: >-
+  Refusectomy finds, explains and monitors safety-classifier refusals in CLI coding
+  agents. For Claude Code it reads the session transcripts to measure how declines
+  cluster within a session, which model declined, what the harness did next, and
+  which messages were refused -- identified by digest, never reproduced -- and it can
+  write a clean copy of a declined session with the decline's own debris removed. For
+  any agent whose API base URL can be set, an observe-only local proxy reads each
+  response's stop reason as it streams, for the Anthropic, OpenAI and Gemini wire
+  formats. Pure Python standard library; everything stays on the machine.
+keywords:
+  - large language models
+  - AI safety
+  - safety classifiers
+  - refusals
+  - Claude Code
+  - coding agents
+  - monitoring
+  - Python

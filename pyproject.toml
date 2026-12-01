@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "refusectomy"
+dynamic = ["version"]
+description = "Find, explain and live-monitor model refusals in CLI coding agents (Claude Code, and any agent through a local proxy)."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+    { name = "Sebastian S. Cocioba" },
+    { name = "Binomica Labs" },
+]
+dependencies = []
+keywords = ["claude", "claude-code", "llm", "refusal", "safety-classifier", "agents", "monitoring"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Monitoring",
+]
+
+[project.urls]
+Homepage   = "https://github.com/Binomica-Labs/refusectomy"
+Repository = "https://github.com/Binomica-Labs/refusectomy"
+Issues     = "https://github.com/Binomica-Labs/refusectomy/issues"
+Changelog  = "https://github.com/Binomica-Labs/refusectomy/blob/main/CHANGELOG.md"
+
+[project.scripts]
+refusectomy = "refusectomy.cli:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "refusectomy.__version__"}
+
+[tool.setuptools.packages.find]
+where = ["src"]

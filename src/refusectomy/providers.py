@@ -1,0 +1,253 @@
+"""How each model API says "declined", read from the wire.
+
+Each provider marks it differently, so each gets a small interpreter; everything above
+this module is provider-neutral.
+
+  anthropic  stop_reason "refusal" (stop_details.category names the classifier) in the
+             message, or in the streamed message_delta; an "error" event otherwise
+  openai     Chat Completions: finish_reason "content_filter", or a "refusal" on the
+             message / delta. Responses: an output item of type "refusal", or status
+             "incomplete" with incomplete_details.reason "content_filter"
+  gemini     candidates[].finishReason SAFETY / PROHIBITED_CONTENT / BLOCKLIST / SPII /
+             IMAGE_SAFETY, or promptFeedback.blockReason; RECITATION is reported apart
+
+`ResponseReader` takes a response's bytes as they arrive -- server-sent events parsed
+incrementally, or a JSON body buffered up to a cap -- and keeps an `Outcome`: enums and
+identifiers only. Text never leaves the reader; the caller digests what it needs.
+"""
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import asdict, dataclass
+
+KINDS = ("ok", "unknown", "error", "recitation", "filtered", "refusal")
+RANK = {k: i for i, k in enumerate(KINDS)}
+GEMINI_BLOCKS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY",
+                 "IMAGE_PROHIBITED_CONTENT"}
+GEMINI_RECITATION = {"RECITATION", "IMAGE_RECITATION"}
+_EVENT_END = re.compile(rb"(?:\r\n|\r|\n){2}")
+
+
+@dataclass
+class Outcome:
+    provider: str
+    kind: str = "ok"            # ok | unknown | error | recitation | filtered | refusal
+    reason: str | None = None   # the provider's own enum: stop / finish / block reason
+    category: str | None = None # classifier category, where the provider names one
+    model: str | None = None
+    response_id: str | None = None
+    mid_stream: bool | None = None   # had output begun when it was declined?
+    output_started: bool = False
+
+    def mark(self, kind: str, reason: str | None = None, category: str | None = None) -> None:
+        """Record a finding; the most severe one seen in a response wins."""
+        if RANK[kind] > RANK[self.kind]:
+            self.kind, self.reason = kind, reason
+            self.category = category or self.category
+            self.mid_stream = self.output_started
+
+    def finish(self, reason: str | None) -> None:
+        if reason and self.kind == "ok":
+            self.reason = str(reason)
+
+    def as_dict(self) -> dict:
+        d = asdict(self)
+        d.pop("output_started")
+        return d
+
+
+def _anthropic_stop(o: Outcome, stop, details) -> None:
+    if stop == "refusal":
+        cat = details.get("category") if isinstance(details, dict) else None
+        o.mark("refusal", "refusal", cat)
+    else:
+        o.finish(stop)
+
+
+def _anthropic(o: Outcome, ev: dict) -> None:
+    t = ev.get("type")
+    if t == "message_start":
+        m = ev.get("message") if isinstance(ev.get("message"), dict) else {}
+        o.model, o.response_id = m.get("model") or o.model, m.get("id") or o.response_id
+    elif t in ("content_block_start", "content_block_delta"):
+        o.output_started = True
+    elif t == "message_delta":
+        d = ev.get("delta") if isinstance(ev.get("delta"), dict) else {}
+        _anthropic_stop(o, d.get("stop_reason"), d.get("stop_details"))
+    elif t == "message":
+        o.model, o.response_id = ev.get("model") or o.model, ev.get("id") or o.response_id
+        o.output_started = bool(ev.get("content"))
+        _anthropic_stop(o, ev.get("stop_reason"), ev.get("stop_details"))
+    elif t == "error":
+        err = ev.get("error") if isinstance(ev.get("error"), dict) else {}
+        o.mark("error", str(err.get("type") or "error"))
+
+
+def _openai(o: Outcome, ev: dict) -> None:
+    o.model = ev.get("model") if isinstance(ev.get("model"), str) else o.model
+    if isinstance(ev.get("id"), str):
+        o.response_id = ev["id"]
+    for ch in ev.get("choices") or []:                      # Chat Completions
+        if not isinstance(ch, dict):
+            continue
+        msg = ch.get("message") or ch.get("delta") or {}
+        if isinstance(msg, dict):
+            if msg.get("content") or msg.get("tool_calls"):
+                o.output_started = True
+            if msg.get("refusal"):
+                o.mark("refusal", "refusal")
+        fr = ch.get("finish_reason")
+        if fr == "content_filter":
+            o.mark("filtered", fr)
+        else:
+            o.finish(fr)
+    t = ev.get("type") if isinstance(ev.get("type"), str) else ""
+    if t.startswith("response.refusal"):                    # Responses, streamed
+        o.mark("refusal", "refusal")
+    elif t.startswith("response.output_text") or t.startswith("response.function_call"):
+        o.output_started = True
+    resp = ev.get("response") if isinstance(ev.get("response"), dict) else (
+        ev if ev.get("object") == "response" else None)
+    if resp:                                                # Responses, body or final event
+        o.model = resp.get("model") or o.model
+        o.response_id = resp.get("id") or o.response_id
+        for item in resp.get("output") or []:
+            for c in (item.get("content") or []) if isinstance(item, dict) else []:
+                if isinstance(c, dict) and c.get("type") == "output_text":
+                    o.output_started = True
+                elif isinstance(c, dict) and c.get("type") == "refusal":
+                    o.mark("refusal", "refusal")
+        inc = resp.get("incomplete_details") if isinstance(resp.get("incomplete_details"), dict) else {}
+        if resp.get("status") == "incomplete" and inc.get("reason") == "content_filter":
+            o.mark("filtered", "content_filter")
+        else:
+            o.finish(resp.get("status"))
+    err = ev.get("error")
+    if isinstance(err, dict):
+        code = err.get("code") or err.get("type") or "error"
+        o.mark("filtered" if code == "content_filter" else "error", str(code))
+
+
+def _gemini(o: Outcome, ev: dict) -> None:
+    o.model = ev.get("modelVersion") or o.model
+    o.response_id = ev.get("responseId") or o.response_id
+    pf = ev.get("promptFeedback") if isinstance(ev.get("promptFeedback"), dict) else {}
+    br = pf.get("blockReason")
+    if br and br != "BLOCK_REASON_UNSPECIFIED":
+        o.mark("filtered", str(br), "prompt")
+    for c in ev.get("candidates") or []:
+        if not isinstance(c, dict):
+            continue
+        if isinstance(c.get("content"), dict) and c["content"].get("parts"):
+            o.output_started = True
+        fr = c.get("finishReason")
+        if fr in GEMINI_BLOCKS:
+            o.mark("filtered", fr)
+        elif fr in GEMINI_RECITATION:
+            o.mark("recitation", fr)
+        else:
+            o.finish(fr)
+    err = ev.get("error")
+    if isinstance(err, dict):
+        o.mark("error", str(err.get("status") or err.get("code") or "error"))
+
+
+INTERPRET = {"anthropic": _anthropic, "openai": _openai, "gemini": _gemini}
+
+
+class ResponseReader:
+    """Feed it a response's bytes as they arrive; `close()` returns the Outcome."""
+
+    MAX_BODY = 64 << 20
+
+    def __init__(self, provider: str, content_type: str = ""):
+        if provider not in INTERPRET:
+            raise ValueError(f"unknown provider {provider!r}")
+        self.outcome = Outcome(provider)
+        self.sse = "event-stream" in (content_type or "").lower()
+        self._buf = bytearray()
+        self._overflow = False
+
+    def feed(self, chunk: bytes) -> None:
+        if self.sse:
+            self._buf += chunk
+            while True:
+                m = _EVENT_END.search(self._buf)
+                if not m:
+                    break
+                block = bytes(self._buf[:m.start()])
+                del self._buf[:m.end()]
+                self._event(block)
+        elif not self._overflow:
+            self._buf += chunk
+            if len(self._buf) > self.MAX_BODY:
+                self._overflow = True
+                self._buf = bytearray()
+
+    def close(self) -> Outcome:
+        if self.sse and self._buf.strip():
+            self._event(bytes(self._buf))
+        elif not self.sse and self._buf and not self._overflow:
+            try:
+                self._json(json.loads(self._buf.decode("utf-8", "replace")))
+            except ValueError:
+                pass
+        if self._overflow and self.outcome.kind == "ok":
+            self.outcome.kind = "unknown"
+        self._buf = bytearray()
+        return self.outcome
+
+    def _event(self, block: bytes) -> None:
+        data = []
+        for line in block.decode("utf-8", "replace").splitlines():
+            if line.startswith("data:"):
+                v = line[5:]
+                data.append(v[1:] if v.startswith(" ") else v)
+        payload = "\n".join(data).strip()
+        if payload and payload != "[DONE]":
+            try:
+                self._json(json.loads(payload))
+            except ValueError:
+                pass
+
+    def _json(self, ev) -> None:
+        if isinstance(ev, list):          # Gemini's non-SSE stream is a JSON array
+            for x in ev:
+                self._json(x)
+        elif isinstance(ev, dict):
+            INTERPRET[self.outcome.provider](self.outcome, ev)
+
+
+def _texts(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return " ".join(str(b.get("text", "")) for b in content
+                        if isinstance(b, dict) and b.get("type") in (None, "text", "input_text")
+                        and isinstance(b.get("text"), str))
+    return ""
+
+
+def last_user_text(provider: str, body: dict) -> str:
+    """The text of the last user message in a request body, to be digested -- never kept."""
+    if not isinstance(body, dict):
+        return ""
+    if provider == "gemini":
+        for c in reversed(body.get("contents") or []):
+            if isinstance(c, dict) and c.get("role", "user") == "user":
+                return " ".join(p.get("text", "") for p in c.get("parts") or []
+                                if isinstance(p, dict) and isinstance(p.get("text"), str))
+        return ""
+    if provider == "openai" and "input" in body and "messages" not in body:
+        inp = body.get("input")
+        if isinstance(inp, str):
+            return inp
+        for m in reversed(inp if isinstance(inp, list) else []):
+            if isinstance(m, dict) and m.get("role") == "user":
+                return _texts(m.get("content"))
+        return ""
+    for m in reversed(body.get("messages") or []):
+        if isinstance(m, dict) and m.get("role") == "user":
+            return _texts(m.get("content"))
+    return ""
