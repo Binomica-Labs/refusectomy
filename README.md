@@ -20,7 +20,7 @@ printing it.
 
 | agent | how Refusectomy reads it | what you get |
 |---|---|---|
-| **Claude Code** | its session logs, plus a Stop hook | every refusal with the classifier's category, the model, Claude Code's switch to a fallback model, and the refused message (as a digest); full forensics |
+| **Claude Code** | its session logs, plus a hook | every refusal, subagents' included, with the classifier's category, the model, Claude Code's switch to a fallback model, and the refused message (as a digest); full forensics |
 | **Any agent whose API base URL you can set** (Anthropic, OpenAI or Gemini wire format) | `refusectomy proxy` | every response's stop reason as it streams, request ids, and the prompt's digest |
 | **GitHub Copilot CLI** | its session log | tool failures and session errors only: it does not log the model's stop reason |
 | **Antigravity CLI** | its session log | error steps; a safety block only when the agent logs it as an error |
@@ -46,12 +46,14 @@ refusectomy watch                 # live, in a second terminal
 refusectomy report --project DIR  # a support-ticket bundle: request ids and digests
 ```
 
-To get a warning inside Claude Code the moment a session declines, add the hook to
+To be warned inside Claude Code when a session declines, add the hook to
 `~/.claude/settings.json`:
 
 ```json
 { "hooks": {
     "Stop":         [{ "hooks": [{ "type": "command", "timeout": 10,
+                       "command": "refusectomy hook claude-code 2>/dev/null || true" }] }],
+    "StopFailure":  [{ "hooks": [{ "type": "command", "timeout": 10,
                        "command": "refusectomy hook claude-code 2>/dev/null || true" }] }],
     "SessionStart": [{ "hooks": [{ "type": "command", "timeout": 10,
                        "command": "refusectomy hook claude-code 2>/dev/null || true" }] }] } }
@@ -60,6 +62,17 @@ To get a warning inside Claude Code the moment a session declines, add the hook 
 The warning is shown to you as a `systemMessage`. It is never added to the model's context:
 feeding "you were just declined" back into the context that declined is how one decline turns
 into a run of them.
+
+`StopFailure` matters most. When a refusal ends a turn, Claude Code treats it as an API error and
+fires `StopFailure` instead of `Stop`, and it ignores anything a hook prints for that event. So
+there Refusectomy sends a desktop notification instead (`{"notify": false}` in `config.json`
+turns that off), and the warning appears in Claude Code at the next turn end.
+
+Subagents never get a warning record from Claude Code. The hook reads their transcripts too and
+reports their declines as their own, not as retries of yours.
+
+Each run reads only what was appended since the last one, so the hook costs the same per turn in
+a 100 MB session as in a new one.
 
 ## Excise: a clean copy of a declined session
 
@@ -80,14 +93,24 @@ the monitor, waiting until the session's log has gone quiet.
 - The hidden "meta" notice message that Claude Code otherwise sends back to the model.
 - The results of any tool calls made inside the declined response. A call that had already run
   keeps its effects on disk, and the report says how many did.
+- A background subagent's completion notice, when that subagent was declined. It would carry the
+  API's decline message into the main conversation. It is matched by the request id of the
+  subagent's own refused record, never by its wording. A foreground subagent's decline is the
+  result of the main model's own tool call, so it stays (removing it would orphan the call), and
+  the report counts it.
 
 **What it keeps: everything else, byte for byte.** That covers your messages, including any that
-quote the notice, every response that wasn't declined, and all the work material. Excision never
-rewords anything, and never removes content because a classifier reacts to it, so the classifier
-still sees everything you actually asked.
+quote the notice, every response that wasn't declined, and all the work material. Each kept line
+is the source's own bytes, with only the session id changed (and a parent link, where it pointed
+at something removed). Excision never rewords anything, and never removes content because a
+classifier reacts to it, so the classifier still sees everything you actually asked.
 
-**How the copy behaves.** The source session is never modified. Resuming the copy starts on your
-default model, which also releases the refusal-fallback lock.
+**How the copy behaves.** The source session is never modified. The copy is made in two passes
+that each read one line at a time, so memory stays flat however large the session is. Asking
+again when nothing has changed returns the same copy, and only one copy of a session is written
+at a time. Resuming the copy starts on your default model, which also releases the
+refusal-fallback lock. The hook makes copies of sessions up to 512 MB itself; for a larger one it
+names `refusectomy excise` rather than risk its timeout.
 
 This was verified end to end: Claude Code resumes a cleaned copy. Asked whether any earlier message
 mentioned a safety classifier, the model in the cleaned copy says no, and the same session
@@ -117,6 +140,14 @@ response back as it streams, reading the stop reason as it goes by. It recognise
 
 Agents that only talk to their vendor's own backend, such as Copilot CLI and Antigravity, can't
 be proxied without intercepting TLS, which Refusectomy doesn't do.
+
+It is built to be left running:
+- **Requests:** bodies over 128 MB get a 413. Ambiguous framing (a negative or doubled length,
+  or both length headers at once) gets a 400 instead of a hung thread.
+- **Connections:** at most 64 at a time, and an idle keep-alive connection is closed after 10
+  minutes.
+- **Truncated responses:** if the API hangs up mid-response, the agent sees a broken stream
+  rather than one that looks complete, and the log records an error.
 
 ## What the evidence says
 
@@ -150,7 +181,8 @@ that keep them honest.
 - **Everything stays local.** There is no telemetry and no network access, except the proxy
   forwarding your agent's own requests to the API it was already calling.
 - **The proxy records metadata only.** It listens on loopback only, and never records headers,
-  bodies, query strings (where Gemini can carry an API key) or text.
+  bodies, query strings (where Gemini can carry an API key) or text. Its log is readable by you
+  alone and rotates at 32 MB.
 - **It only observes.** It never rewrites, retries, or searches for phrasings that get past a
   classifier. `bisect` reports what reproduces a decline, nothing more.
 - **Where files go.** Reports and state live in `$REFUSECTOMY_HOME`, or by default in
@@ -184,4 +216,5 @@ The code is in `src/refusectomy/`:
 
 ## License
 
-MIT, copyright 2026 Sebastian S. Cocioba, Binomica Labs. See [LICENSE](LICENSE).
+MIT, copyright 2026 Sebastian S. Cocioba, Binomica Labs. See
+[LICENSE](https://github.com/Binomica-Labs/refusectomy/blob/main/LICENSE).

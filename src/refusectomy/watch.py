@@ -10,6 +10,7 @@ profile` has measured them on this machine.
 from __future__ import annotations
 
 import argparse
+import itertools
 import json
 import os
 import sys
@@ -35,51 +36,102 @@ def _when(ts: str) -> datetime | None:
 
 
 class Tail:
-    """New complete lines of a growing file. A partial last line waits for its newline."""
+    """New complete lines of a growing file, read in bounded chunks. A partial last line
+    waits for its newline. With `needles`, only lines containing one are returned -- the
+    rest are skipped without being copied, let alone parsed -- and a line longer than
+    MAX_LINE is dropped rather than buffered whole: memory stays bounded however large
+    the file, or the burst written to it."""
+    CHUNK = 1 << 20
+    MAX_LINE = 64 << 20
 
-    def __init__(self, path: str, from_end: bool):
-        self.path, self.rem = path, b""
+    def __init__(self, path: str, from_end: bool, needles: tuple | None = None):
+        self.path, self.needles = path, needles
+        self.rem, self.skipping = bytearray(), False
+        self.pos, self.ident, self.mtime, self.due = 0, None, 0.0, 0.0
         try:
-            self.pos = os.path.getsize(path) if from_end else 0
+            st = os.stat(path)
+            self.pos = st.st_size if from_end else 0
+            self.ident, self.mtime = (st.st_ino, st.st_dev), st.st_mtime
         except OSError:
-            self.pos = 0
+            pass
 
     def lines(self) -> list[bytes]:
         try:
-            size = os.path.getsize(self.path)
+            st = os.stat(self.path)
         except OSError:
             return []
-        if size < self.pos:                       # truncated or replaced
-            self.pos, self.rem = 0, b""
-        if size == self.pos:
+        self.mtime = st.st_mtime
+        ident = (st.st_ino, st.st_dev)
+        if st.st_size < self.pos or (self.ident is not None and ident != self.ident):
+            self.pos, self.rem, self.skipping = 0, bytearray(), False    # truncated or replaced
+        self.ident = ident
+        if st.st_size == self.pos:
             return []
-        with open(self.path, "rb") as fh:
+        out: list[bytes] = []
+        try:
+            fh = open(self.path, "rb")
+        except OSError:
+            return []
+        with fh:
             fh.seek(self.pos)
-            data = fh.read(size - self.pos)
-        self.pos += len(data)
-        parts = (self.rem + data).split(b"\n")
-        self.rem = parts.pop()
-        return [p for p in parts if p.strip()]
+            left = st.st_size - self.pos
+            while left > 0:
+                data = fh.read(min(self.CHUNK, left))
+                if not data:
+                    break
+                left -= len(data)
+                self.pos += len(data)
+                self._take(data, out)
+        return out
+
+    def _take(self, data: bytes, out: list) -> None:
+        if self.skipping:                         # the rest of an oversized line
+            nl = data.find(b"\n")
+            if nl < 0:
+                return
+            data, self.skipping = data[nl + 1:], False
+        rem = self.rem
+        rem += data
+        i = 0
+        while True:
+            nl = rem.find(b"\n", i)
+            if nl < 0:
+                break
+            if nl > i and (self.needles is None or any(rem.find(n, i, nl) >= 0 for n in self.needles)):
+                line = bytes(rem[i:nl])
+                if line.strip():
+                    out.append(line)
+            i = nl + 1
+        del rem[:i]
+        if len(rem) > self.MAX_LINE:
+            rem.clear()
+            self.skipping = True
 
 
 class Watcher:
+    HOT_S = 3600.0            # a log written within the hour is checked every poll
+    SEEN_MAX = 100_000        # remembered signal keys; the oldest half goes past this
+
     def __init__(self, agents: list[Agent], since_minutes: float = 0, out=print,
                  as_json: bool = False, notify: bool = False, show_tools: bool = False,
-                 profile: dict | None = None, excise: bool = False, quiet_s: float = 3.0):
+                 profile: dict | None = None, excise: bool = False, quiet_s: float = 3.0,
+                 cold_s: float = 5.0):
         self.agents, self.out, self.as_json = agents, out, as_json
         self.notify, self.show_tools, self.profile = notify, show_tools, profile or {}
         self.cutoff = time.time() - 60 * since_minutes
         self.since = since_minutes
         self.tails: dict[str, tuple[Agent, Tail]] = {}
-        self.seen: set = set()
+        self.seen: dict = {}                      # an insertion-ordered set, bounded
         self.declines: Counter = Counter()
         self._first_scan = True
-        self.excise, self.quiet_s = excise, quiet_s
+        self.excise, self.quiet_s, self.cold_s = excise, quiet_s, cold_s
         self.pending: dict[str, str] = {}         # transcript path -> session, awaiting quiet
 
     def discover(self) -> None:
+        present = set()
         for ag in self.agents:
             for f in ag.files():
+                present.add(f)
                 if f in self.tails:
                     continue
                 try:
@@ -89,13 +141,28 @@ class Watcher:
                 # At start-up an existing log is read from its end, unless --since asks
                 # for its recent past; a log that appears later is a new session, read whole.
                 from_end = self._first_scan and not (self.since and recent)
-                self.tails[f] = (ag, Tail(f, from_end))
+                self.tails[f] = (ag, Tail(f, from_end, ag.needles))
+        for f in [f for f in self.tails if f not in present]:
+            del self.tails[f]                     # deleted: a retired copy, a removed session
         self._first_scan = False
+
+    def _remember(self, key) -> None:
+        self.seen[key] = None
+        if len(self.seen) > self.SEEN_MAX:
+            for k in list(itertools.islice(self.seen, self.SEEN_MAX // 2)):
+                del self.seen[k]
 
     def poll(self) -> int:
         found = []
+        now = time.time()
         for path, (ag, tail) in list(self.tails.items()):
-            for raw in tail.lines():
+            # A log nobody has written to for an hour is checked every cold_s, not every
+            # poll: thousands of old sessions then cost a stat each every few seconds.
+            if tail.due > now:
+                continue
+            raws = tail.lines()
+            tail.due = 0.0 if raws or now - tail.mtime < self.HOT_S else now + self.cold_s
+            for raw in raws:
                 try:
                     rec = json.loads(raw)
                 except ValueError:
@@ -122,9 +189,11 @@ class Watcher:
                 if time.time() - os.path.getmtime(path) < self.quiet_s:
                     continue
                 from refusectomy import excise
-                res = excise.make_clean_copy(path, sid)
+                res = excise.make_clean_copy(path, sid, wait_s=0)
             except Exception:
                 res = None
+            if res and res.get("busy"):
+                continue                          # the hook is writing one: look again next poll
             del self.pending[path]
             if res and res.get("written") and not self.as_json:
                 self.out(f"{'':10}-> clean copy without the decline's debris: /resume {res['fork_session']}")
@@ -142,18 +211,20 @@ class Watcher:
         if self.since and when and when.timestamp() < self.cutoff:
             return 0
         sess = (sig.get("agent"), sig.get("session"))
-        key = (sess, sig.get("request_id")) if sig.get("request_id") else None
+        # Keyed by request, not by session: a fork -- Claude Code's own, or a clean copy --
+        # repeats its source's history under a new session id, and those are old declines.
+        key = (sig.get("agent"), sig.get("request_id")) if sig.get("request_id") else None
         if key and key in self.seen:
             # The warning record for a refusal already reported: only a fallback is news.
             if sig.get("fallback") and (key, "fallback") not in self.seen:
-                self.seen.add((key, "fallback"))
+                self._remember((key, "fallback"))
                 self._emit(sig, [self._latch(sig)])
                 return 1
             return 0
         if key:
-            self.seen.add(key)
+            self._remember(key)
             if sig.get("fallback"):
-                self.seen.add((key, "fallback"))
+                self._remember((key, "fallback"))
         advice = []
         if sig.get("kind") in DECLINE:
             self.declines[sess] += 1

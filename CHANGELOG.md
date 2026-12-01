@@ -1,5 +1,72 @@
 # Changelog
 
+## 0.3.0 — 2026-12-01
+
+Lighter and harder to break, and a refusal that ends a turn is no longer missed.
+
+### Found while using it
+- A refusal that ends a turn fires Claude Code's `StopFailure` hook event, not `Stop`, and
+  Claude Code ignores what a hook prints there. So the warning never appeared at the moment it
+  mattered most. Register the hook for `StopFailure` too (see the README). There it counts the
+  decline, writes the clean copy, sends a desktop notification, and leaves the in-app warning
+  for the next turn end.
+- Subagent declines were reported as "harness retries inside the declined turns". They are now
+  named as subagent declines, with the model they ran on.
+- `excise` left a declined background subagent's notice, which carries the API's decline message,
+  in the main conversation. It is now removed, matched by the refused record's request id.
+
+### Lighter
+Measured on a 313-transcript, 1.7 GB corpus:
+
+| | 0.2.0 | 0.3.0 |
+|---|---|---|
+| hook, per turn, 118–143 MB session | 0.7–1.1 s, 170–265 MB | 0.08–0.13 s, 21 MB |
+| `profile` | 10.5 s, 2.05 GB | 4.7 s, 76 MB |
+| `audit` | 17.3 s, 2.05 GB | 5.7 s, 76 MB |
+| `excise`, 118 MB session | 1.3 s, 180 MB | 1.2 s, 38 MB |
+
+- The transcript reader no longer keeps every record to look up refused messages. It parses
+  only the lines that can matter, using byte tests that are never wrong when they rule a line
+  out, and fetches the refused messages in a second, byte-level pass.
+- The hook resumes where it stopped and reads only what was appended. It recounts from scratch
+  if the transcript was replaced, truncated or rewritten, which a checksum of the bytes just
+  before the saved offset catches.
+- `excise` streams the source in two passes. It keeps every kept line as the source's own bytes
+  (session id aside); before, every line was re-serialized.
+- `watch` reads logs in bounded chunks, parses only lines naming a refusal, checks logs idle for
+  an hour every 5 s instead of every second, and drops logs that were deleted.
+- `audit`'s memory-file check used two regexes that were quadratic in line length. They are
+  rewritten, with identical matches.
+
+### Harder to break
+- `excise`:
+  - A lone UTF-16 surrogate (half an emoji, cut off) no longer crashes the copy.
+  - A failed copy leaves no temp file, and stale ones are swept.
+  - It checks for free disk space first.
+  - One writer per session; asking again with nothing new returns the same copy.
+  - The ledger survives a damaged line.
+- Hook:
+  - Its saved state is type-checked; anything malformed is recounted, never fatal.
+  - A copy that outlives the hook's timeout leaves the warning owed rather than retried forever.
+  - Sessions over 512 MB are not copied inside the hook.
+  - A `SessionStart` after a compaction no longer repeats the resume warning.
+- `watch`:
+  - A fork's copied history is not reported again.
+  - A replaced log is reread from its start.
+  - Lines over 64 MB are skipped, not buffered.
+- Proxy, stream parsing:
+  - The event-stream parser follows the spec. Lines end only at CR, LF or CRLF, so a U+2028
+    inside JSON no longer drops an event; that event could be the one carrying the refusal.
+  - A CRLF split across reads is handled, and multi-line data is joined.
+  - Event size is bounded.
+  - A compressed body is reported as `unknown` rather than `ok`.
+- Proxy, connections:
+  - Strict request framing (400) and a 128 MB request cap (413).
+  - An upstream that hangs up mid-response is recorded as an error, and the agent sees a broken
+    stream instead of a clean end.
+  - At most 64 connections, and idle keep-alive connections time out.
+  - The signal log is created 0600 and rotates.
+
 ## 0.2.0 — 2026-12-01
 
 First public release.

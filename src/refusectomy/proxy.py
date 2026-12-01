@@ -40,7 +40,10 @@ from refusectomy.providers import ResponseReader, Outcome, last_user_text
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
        "trailer", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
-       "accept-encoding"}
+       "accept-encoding", "expect"}      # the proxy answers 100-continue itself
+MAX_REQUEST = 128 << 20     # well above any provider's own request limit
+MAX_CONNECTIONS = 64        # an agent's connection pool is a handful; this bounds the threads
+IDLE_TIMEOUT_S = 600        # a client connection silent this long is closed
 DEFAULT_ROUTES = {
     "anthropic": ("anthropic", "https://api.anthropic.com"),
     "openai": ("openai", "https://api.openai.com"),
@@ -60,7 +63,12 @@ def _now() -> str:
 
 
 class SignalLog:
-    """Thread-safe JSONL sink plus an optional per-signal callback (printing, notifying)."""
+    """Thread-safe JSONL sink plus an optional per-signal callback (printing, notifying).
+
+    Readable by its owner only, rotated to `<path>.1` past MAX_BYTES so a proxy left
+    running for months cannot fill a disk, and never fatal: a failed write costs that
+    line, not the response the agent is waiting for."""
+    MAX_BYTES = 32 << 20
 
     def __init__(self, path: str | None, on_signal=None):
         self.path, self.on_signal, self._lock = path, on_signal, threading.Lock()
@@ -68,12 +76,27 @@ class SignalLog:
             os.makedirs(os.path.dirname(path), exist_ok=True)
 
     def __call__(self, sig: dict) -> None:
+        line = (json.dumps(sig) + "\n").encode()
         with self._lock:
             if self.path:
-                with open(self.path, "a") as fh:
-                    fh.write(json.dumps(sig) + "\n")
+                try:
+                    try:
+                        if os.path.getsize(self.path) + len(line) > self.MAX_BYTES:
+                            os.replace(self.path, self.path + ".1")
+                    except FileNotFoundError:
+                        pass
+                    fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+                    try:
+                        os.write(fd, line)
+                    finally:
+                        os.close(fd)
+                except OSError:
+                    pass
             if self.on_signal:
-                self.on_signal(sig)
+                try:
+                    self.on_signal(sig)
+                except Exception:
+                    pass
 
 
 def describe(sig: dict) -> str:
@@ -95,18 +118,27 @@ def describe(sig: dict) -> str:
     return "  ".join(bits)
 
 
-def notify(title: str, line: str) -> None:
-    """Best-effort desktop notification; never blocks, never raises."""
+def notify(title: str, line: str, wait_s: float = 0) -> None:
+    """Best-effort desktop notification; never raises. `wait_s` waits that long for it to
+    be handed over -- a hook's process may be cleaned up the moment the hook exits."""
     try:
         if shutil.which("notify-send"):
-            subprocess.Popen(["notify-send", title, line], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+            p = subprocess.Popen(["notify-send", title, line], stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
         elif sys.platform == "darwin" and shutil.which("osascript"):
-            subprocess.Popen(["osascript", "-e", f"display notification {json.dumps(line)} "
-                                                 f"with title {json.dumps(title)}"],
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p = subprocess.Popen(["osascript", "-e", f"display notification {json.dumps(line)} "
+                                                     f"with title {json.dumps(title)}"],
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            return
+        if wait_s:
+            p.wait(timeout=wait_s)
     except Exception:
         pass
+
+
+class _TooLarge(Exception):
+    pass
 
 
 class ProxyServer(http.server.ThreadingHTTPServer):
@@ -114,17 +146,38 @@ class ProxyServer(http.server.ThreadingHTTPServer):
     allow_reuse_address = True
 
     def __init__(self, addr, routes: dict, sink, timeout_s: float = 900,
-                 ssl_context: ssl.SSLContext | None = None):
+                 ssl_context: ssl.SSLContext | None = None, max_connections: int = MAX_CONNECTIONS):
         host = addr[0]
         self.address_family = socket.AF_INET6 if ":" in host else socket.AF_INET
         super().__init__(addr, Handler)
         self.routes, self.sink, self.timeout_s = routes, sink, timeout_s
         self.ssl_context = ssl_context or ssl.create_default_context()
+        self._slots = threading.BoundedSemaphore(max_connections)
+
+    def process_request(self, request, client_address):
+        # One thread per connection, up to a bound: past it, a plain 503 now beats a
+        # thread per stuck client forever.
+        if not self._slots.acquire(blocking=False):
+            try:
+                request.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n"
+                                b"Connection: close\r\n\r\n")
+            except OSError:
+                pass
+            self.shutdown_request(request)
+            return
+        super().process_request(request, client_address)
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "refusectomy-proxy"
+    timeout = IDLE_TIMEOUT_S    # an idle keep-alive connection otherwise holds its thread forever
 
     def log_message(self, *args) -> None:   # no access log: a path can carry a key
         pass
@@ -144,19 +197,48 @@ class Handler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _body(self) -> bytes | None:
-        n = self.headers.get("Content-Length")
-        if n is not None:
-            return self.rfile.read(int(n))
-        if "chunked" in (self.headers.get("Transfer-Encoding") or "").lower():
+        """The request body, framed strictly: anything ambiguous is a ValueError (400), not
+        a guess -- a negative length once read until the client gave up."""
+        te = (self.headers.get("Transfer-Encoding") or "").strip().lower()
+        cl = self.headers.get_all("Content-Length") or []
+        if te and cl:
+            raise ValueError("both Content-Length and Transfer-Encoding")
+        if cl:
+            vals = {v.strip() for v in ",".join(cl).split(",")}
+            if len(vals) != 1:
+                raise ValueError("conflicting Content-Length")
+            v = vals.pop()
+            if not (v.isascii() and v.isdigit()):
+                raise ValueError("bad Content-Length")
+            n = int(v)
+            if n > MAX_REQUEST:
+                raise _TooLarge()
+            body = self.rfile.read(n)
+            if len(body) != n:
+                raise ValueError("body shorter than its Content-Length")
+            return body
+        if te:
+            if te.split(",")[-1].strip() != "chunked":
+                raise ValueError("unsupported transfer coding")
             out = bytearray()
             while True:
-                size = int(self.rfile.readline().split(b";")[0].strip() or b"0", 16)
+                line = self.rfile.readline(1024)
+                size = line.split(b";")[0].strip()
+                if not line.endswith(b"\n") or not size or \
+                        any(c not in b"0123456789abcdefABCDEF" for c in size):
+                    raise ValueError("bad chunk size")
+                size = int(size, 16)
                 if size == 0:
-                    while self.rfile.readline() not in (b"\r\n", b"\n", b""):
-                        pass
-                    return bytes(out)
-                out += self.rfile.read(size)
-                self.rfile.readline()
+                    for _ in range(100):             # trailers, then the blank line
+                        if self.rfile.readline(65537) in (b"\r\n", b"\n", b""):
+                            return bytes(out)
+                    raise ValueError("too many trailers")
+                if len(out) + size > MAX_REQUEST:
+                    raise _TooLarge()
+                data = self.rfile.read(size)
+                if len(data) != size or self.rfile.readline(3) not in (b"\r\n", b"\n"):
+                    raise ValueError("bad chunk")
+                out += data
         return None
 
     def _relay(self) -> None:
@@ -172,14 +254,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
         target = up.path.rstrip("/") + "/" + rest
         try:
             body = self._body()
+        except _TooLarge:
+            self.close_connection = True
+            return self._reply(413, {"error": {"type": "refusectomy_proxy",
+                                               "message": "request body too large"}})
         except (ValueError, OSError):
             # Malformed framing must get an answer, not a dead thread and a client timeout.
             self.close_connection = True
             return self._reply(400, {"error": {"type": "refusectomy_proxy",
                                                "message": "malformed request body framing"}})
-        headers = {k: v for k, v in self.headers.items() if k.lower() not in HOP}
+        headers: dict = {}
+        names: dict = {}
+        for k, v in self.headers.items():          # a repeated header is joined, not dropped
+            if k.lower() in HOP:
+                continue
+            if k.lower() in names:
+                headers[names[k.lower()]] += ", " + v
+            else:
+                names[k.lower()] = k
+                headers[k] = v
         headers["Host"] = up.netloc
         headers["Accept-Encoding"] = "identity"   # read the stream as it is, not compressed
+        conn = None
         try:
             if up.scheme == "https":
                 conn = http.client.HTTPSConnection(up.hostname, up.port, timeout=self.server.timeout_s,
@@ -189,34 +285,52 @@ class Handler(http.server.BaseHTTPRequestHandler):
             conn.request(self.command, target, body=body, headers=headers)
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as e:
+            if conn is not None:
+                conn.close()
             self._emit(provider, name, rest, 502, Outcome(provider, "error", type(e).__name__),
                        None, body, t0)
             return self._reply(502, {"error": {"type": "refusectomy_proxy",
                                                "message": f"upstream unreachable: {type(e).__name__}"}})
-        reader = ResponseReader(provider, resp.getheader("Content-Type", ""))
-        self.send_response_only(resp.status, resp.reason)
-        for k, v in resp.getheaders():
-            if k.lower() not in HOP:
-                self.send_header(k, v)
+        reader = ResponseReader(provider, resp.getheader("Content-Type", ""),
+                                resp.getheader("Content-Encoding", ""))
         has_body = self.command != "HEAD" and resp.status not in (204, 304) and resp.status >= 200
-        if has_body:
-            self.send_header("Transfer-Encoding", "chunked")
-        else:
-            self.send_header("Content-Length", "0")
-        self.end_headers()
         try:
+            try:
+                self.send_response_only(resp.status, resp.reason)
+                for k, v in resp.getheaders():
+                    if k.lower() not in HOP:
+                        self.send_header(k, v)
+                self.send_header(*(("Transfer-Encoding", "chunked") if has_body else ("Content-Length", "0")))
+                self.end_headers()
+            except OSError:
+                has_body, self.close_connection = False, True      # the client already left
+                reader.outcome.finish("client_closed")
             while has_body:
-                data = resp.read1(65536)
+                try:
+                    data = resp.read1(65536)
+                except (OSError, http.client.HTTPException) as e:
+                    # The upstream failed mid-response. The client gets no terminating chunk,
+                    # so it sees a broken stream rather than a short one that looks complete.
+                    reader.outcome.mark("error", f"upstream_{type(e).__name__}")
+                    self.close_connection = True
+                    break
+                if data:
+                    reader.feed(data)
+                elif resp.length:
+                    # End of body with bytes still owed: read1() returns b"" here instead of
+                    # raising, and forwarding the end would pass a cut-off body off as whole.
+                    reader.outcome.mark("error", "upstream_IncompleteRead")
+                    self.close_connection = True
+                    break
+                try:
+                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if data else b"0\r\n\r\n")
+                    self.wfile.flush()
+                except OSError:
+                    self.close_connection = True          # the client left; record what was seen
+                    reader.outcome.finish("client_closed")
+                    break
                 if not data:
                     break
-                reader.feed(data)
-                self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
-                self.wfile.flush()
-            if has_body:
-                self.wfile.write(b"0\r\n\r\n")
-                self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError):
-            self.close_connection = True    # the client left; still record what was seen
         finally:
             conn.close()
         out = reader.close()

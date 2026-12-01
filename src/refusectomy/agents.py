@@ -40,6 +40,10 @@ class Agent:
     watch: str
     reader: Callable[[dict, str], list]
     refusal_aware: bool
+    # Bytes a line must contain for the reader to make anything of it. The watch tests
+    # this before parsing, so the bulk of a log -- tool output, file contents -- is never
+    # parsed at all. None parses every line.
+    needles: tuple | None = None
 
     def files(self) -> list[str]:
         return sorted(f for f in glob.glob(self.pattern, recursive=True) if os.path.isfile(f))
@@ -115,14 +119,17 @@ def registry(home: str | None = None) -> list[Agent]:
     return [
         Agent("claude-code", os.path.join(TRANSCRIPT_ROOT, "**", "*.jsonl"),
               "refusals, classifier category, model fallback, refused message (digest)",
-              "watch; hook claude-code; forensics (profile, report, ...)", _claude, True),
+              "watch; hook claude-code; forensics (profile, report, ...)", _claude, True,
+              (b"refusal",)),                # stop_reason "refusal" and subtype model_refusal_*
         Agent("copilot", os.path.join(h, ".copilot", "session-state", "*", "events.jsonl"),
               "tool failures and session errors only -- no model stop reason is logged",
-              "watch (errors only); its model traffic is not proxiable", _copilot, False),
+              "watch (errors only); its model traffic is not proxiable", _copilot, False,
+              (b"error",)),
         Agent("antigravity", os.path.join(h, ".gemini", "antigravity-cli", "brain", "*",
                                           ".system_generated", "logs", "transcript_full.jsonl"),
               "error steps; safety blocks only when logged as errors",
-              "watch (errors only); its model traffic is not proxiable", _antigravity, False),
+              "watch (errors only); its model traffic is not proxiable", _antigravity, False,
+              (b"ERROR_MESSAGE",)),
         Agent("proxy", signals_path(),
               "every response's stop reason, from any agent pointed at the proxy",
               "proxy, then watch", _proxy, True),

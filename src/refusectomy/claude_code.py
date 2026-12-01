@@ -29,14 +29,13 @@ import datetime as dt
 import functools
 import glob
 import hashlib
-import inspect
 import json
 import math
 import os
 import re
-import statistics
 import sys
 import textwrap
+import time
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 
@@ -118,7 +117,7 @@ def transcript_files(cwd_filter: str | None = None) -> list[str]:
     return sorted(set(out))
 
 
-@dataclass
+@dataclass(slots=True)
 class Turn:
     """One assistant API result, refusal or not."""
     uuid: str = ""
@@ -186,7 +185,7 @@ def project_of(path: str) -> str:
     return os.path.basename(d)
 
 
-@dataclass
+@dataclass(slots=True)
 class Event:
     """One refusal EVENT, keyed off Claude Code's own system warning record.
 
@@ -198,6 +197,7 @@ class Event:
     bookkeeping records like total_tokens_reminder ~2/3 of the time).
     """
     request_id: str | None = None
+    uuid: str = ""              # the warning record's own uuid: one decline, however often copied
     ts: str = ""
     session: str = ""
     project: str = ""
@@ -253,7 +253,7 @@ def fingerprint(txt: str) -> tuple[str, int, str]:
     forensics actually needs (cross-reference, dedupe, cite in a report), and verbatim
     text is opt-in and goes to a file the human reads directly.
     """
-    sha = hashlib.sha256(txt.encode("utf-8", "replace")).hexdigest()[:12]
+    sha = _sha12(txt)
     words = len(txt.split())
     n = len(txt)
     if not n:
@@ -265,6 +265,11 @@ def fingerprint(txt: str) -> tuple[str, int, str]:
     shape = (f"{n}c/{words}w  alpha {100 * alpha // n}%  digit {100 * digit // n}%  "
              f"space {100 * space // n}%  other {100 * other // n}%")
     return sha, words, shape
+
+
+def _sha12(txt: str) -> str:
+    """The digest a message is known by: fingerprint()'s, without the shape it also counts."""
+    return hashlib.sha256(txt.encode("utf-8", "replace")).hexdigest()[:12]
 
 
 def is_control(txt: str) -> bool:
@@ -305,8 +310,111 @@ def classify_user_record(rec) -> tuple[str, str]:
     return kind, joined
 
 
+# ---------------------------------------------------------------- reading transcripts
+# Claude Code writes each record as one line of compact JSON (JSON.stringify), and most of
+# the bytes are tool output inside user records: 53% of one 1.6 GB corpus, against 14% for
+# the assistant records every count here is built from. So a line is parsed only when it
+# can matter, decided by byte tests that may say "maybe" wrongly but never "no" wrongly.
+# A line in any other layout -- Python's json.dumps puts ": " after each key, as every test
+# fixture does -- skips the tests and is parsed in full.
+_ASSISTANT = b'"type":"assistant"'
+_TOP_USER = b'"type":"user"'
+_SMALL = 1 << 20            # refusal warnings and lineage records are a few hundred bytes
+
+
+def _may_matter(line: bytes) -> bool:
+    """False only for a line that provably holds no record load_events reads."""
+    if b'": ' in line[:64]:
+        return True                         # not JSON.stringify's layout: parse it in full
+    # A user record's own "type" key comes before its message. Found in the first 4 KB with
+    # nothing but scalars ahead of it (no '{' or '[' after the opening brace), it is the
+    # record's top-level type -- and user records are only ever fetched by uuid, later.
+    p = line.find(_TOP_USER, 0, 4096)
+    if p > 0 and line.find(b"{", 1, p) < 0 and line.find(b"[", 1, p) < 0:
+        return False
+    if _ASSISTANT in line:
+        return True
+    return len(line) < _SMALL and (b"model_refusal" in line or b'"type":"derived-from"' in line)
+
+
+def _loads(line: bytes):
+    """One JSONL record, or None. Invalid UTF-8 reads as replacement characters, as a
+    text-mode reader would; a line that is not valid JSON is skipped."""
+    try:
+        return json.loads(line)
+    except UnicodeDecodeError:
+        try:
+            return json.loads(line.decode("utf-8", "replace"))
+        except ValueError:
+            return None
+    except ValueError:
+        return None
+
+
+def _uuid_values(line: bytes) -> list[bytes]:
+    """Every value of a key named exactly "uuid" in a raw JSON line, without parsing it."""
+    out, i = [], line.find(b'"uuid":')
+    while i >= 0:
+        j = i + 7
+        while line[j:j + 1] in (b" ", b"\t"):
+            j += 1
+        if line[j:j + 1] == b'"':
+            k = line.find(b'"', j + 1)
+            if k > 0:
+                out.append(line[j + 1:k])
+        i = line.find(b'"uuid":', j)
+    return out
+
+
+def _fetch_by_uuid(wanted: dict, files: list[str], sessions) -> dict[str, dict]:
+    """The few records refusal warnings name, read back by uuid in a byte-level pass.
+
+    Keeping every parsed record to answer these lookups held 2 GB for a 1.6 GB corpus.
+    A refused message sits in the transcript of its own warning record, which is searched
+    first; the rest of the corpus is read only for whatever is still missing.
+    """
+    found: dict[str, dict] = {}
+
+    def search(path: str, want) -> None:
+        keys = {u.encode(): u for u in want if u not in found}
+        if not keys:
+            return
+        try:
+            fh = open(path, "rb")
+        except OSError:
+            return
+        with fh:
+            for line in fh:
+                if not any(v in keys for v in _uuid_values(line)):
+                    continue
+                rec = _loads(line)
+                u = rec.get("uuid") if isinstance(rec, dict) else None
+                if not isinstance(u, str) or u.encode() not in keys:
+                    continue
+                if sessions and (rec.get("sessionId") or rec.get("session_id") or "") not in sessions:
+                    continue
+                found[u] = rec
+                del keys[u.encode()]
+                if not keys:
+                    return
+
+    home: dict[str, set] = {}
+    for u, f in wanted.items():
+        home.setdefault(f, set()).add(u)
+    for f, us in home.items():
+        search(f, us)
+    rest = set(wanted) - set(found)
+    for f in files:
+        if not rest:
+            break
+        search(f, rest)
+        rest -= set(found)
+    return found
+
+
 def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
-                files: list[str] | None = None):
+                files: list[str] | None = None, offsets: dict | None = None,
+                antecedents: bool = True):
     """Authoritative refusal events + deduped assistant turns for base rates.
 
     Returns (events, turns_by_request, seen_files). Assistant records are deduped by
@@ -317,37 +425,49 @@ def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
     guard needs one session's file in milliseconds on every turn end, and giving it a
     narrow entry into this parser is the alternative to writing it a second one --
     which is bug 7, and is now an audit invariant.
+
+    `offsets` ({path: byte offset}) reads each file from its offset and is updated to
+    where reading stopped: the end of the last complete line, so a live writer's partial
+    last line is read whole next time. `antecedents=False` skips fetching the refused
+    messages, which only the forensics need.
     """
     sys_refusals: list[dict] = []
-    by_uuid: dict[str, dict] = {}
     assistant: dict[str, Turn] = {}
     synth: dict[str, Turn] = {}
     derived: dict[str, set] = {}                  # session -> sessions it was forked from
     rid_sessions: dict[str, set] = collections.defaultdict(set)
     files = list(files) if files is not None else transcript_files(cwd_filter)
+    intern = sys.intern
+
+    def _i(x):
+        return intern(x) if type(x) is str else x
+
     for f in files:
-        project = project_of(f)
+        project = intern(project_of(f))
         stem = os.path.splitext(os.path.basename(f))[0]
+        start = offsets.get(f, 0) if offsets is not None else 0
         try:
-            fh = open(f, "r", errors="replace")
+            fh = open(f, "rb")
         except OSError:
             continue
         with fh:
+            if start:
+                fh.seek(start)
+            pos = start
             for line in fh:
-                if not line.strip():
+                if offsets is not None:
+                    if not line.endswith(b"\n"):
+                        break               # a live writer's partial last line: next time
+                    pos += len(line)
+                if not _may_matter(line):
                     continue
-                try:
-                    rec = json.loads(line)
-                except Exception:
-                    continue
+                rec = _loads(line)
                 if not isinstance(rec, dict):
                     continue
                 sid = rec.get("sessionId") or rec.get("session_id") or ""
                 if sessions and sid not in sessions:
                     continue
                 u = rec.get("uuid")
-                if u:
-                    by_uuid[u] = rec
                 rtype = rec.get("type")
                 if rtype == "derived-from":
                     derived.setdefault(sid, set()).update(
@@ -355,6 +475,7 @@ def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
                     continue
                 if rtype == "system" and str(rec.get("subtype", "")).startswith("model_refusal"):
                     rec["_project"] = project
+                    rec["_file"] = f
                     sys_refusals.append(rec)
                     continue
                 if rtype != "assistant":
@@ -371,18 +492,19 @@ def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
                 content = msg.get("content")
                 ctypes = [b.get("type", "?") for b in content
                           if isinstance(b, dict)] if isinstance(content, list) else []
-                model = rec.get("requestedModel") or msg.get("model") or ""
+                model = _i(rec.get("requestedModel") or msg.get("model") or "")
+                sid = _i(sid)
                 t = Turn(
                     uuid=u or "", parent=rec.get("parentUuid") or "", session=sid,
-                    project=project, cwd=rec.get("cwd") or "", ts=rec.get("timestamp") or "",
-                    version=rec.get("version") or "", model=model,
-                    effort=str(rec.get("effort") or rec.get("perTurnEffort") or ""),
+                    project=project, cwd=_i(rec.get("cwd") or ""), ts=rec.get("timestamp") or "",
+                    version=_i(rec.get("version") or ""), model=model,
+                    effort=intern(str(rec.get("effort") or rec.get("perTurnEffort") or "")),
                     synthetic=(model == "<synthetic>"), sidechain=bool(rec.get("isSidechain")),
-                    thread=(f"{sid}/{rec.get('agentId') or stem}" if rec.get("isSidechain")
+                    thread=(_i(f"{sid}/{rec.get('agentId') or stem}") if rec.get("isSidechain")
                             else sid),
                     has_request_id=bool(rec.get("requestId")),
-                    stop_reason=msg.get("stop_reason"),
-                    category=sd.get("category"), explanation=sd.get("explanation"),
+                    stop_reason=_i(msg.get("stop_reason")),
+                    category=_i(sd.get("category")), explanation=sd.get("explanation"),
                     prefill_claim=sd.get("fallback_has_prefill_claim"),
                     classifier_req=rec.get("serverClassifierRequest"), request_id=rid,
                     input_tokens=_iget(usage, "input_tokens"),
@@ -417,6 +539,8 @@ def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
                         (prev.output_tokens, len(prev.content_types)):
                     assistant[rid] = t
                 assistant[rid].content_types = merged
+            if offsets is not None:
+                offsets[f] = pos
 
     for rid, t in synth.items():
         assistant.setdefault(rid, t)
@@ -459,12 +583,16 @@ def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
         if home and s.get("sessionId") == home and cur.get("sessionId") != home:
             chosen[key] = s
     sys_refusals = list(chosen.values())
+    resolved = _fetch_by_uuid(
+        {ru: s["_file"] for s in sys_refusals
+         if isinstance(ru := s.get("refusedUserMessageUuid"), str) and ru},
+        files, sessions) if antecedents else {}
 
     events: list[Event] = []
     for s in sys_refusals:
         ru = s.get("refusedUserMessageUuid")
         ev = Event(
-            request_id=s.get("requestId"), ts=s.get("timestamp") or "",
+            request_id=s.get("requestId"), uuid=s.get("uuid") or "", ts=s.get("timestamp") or "",
             session=s.get("sessionId") or s.get("session_id") or "",
             project=s.get("_project", ""), cwd=s.get("cwd") or "",
             category=s.get("apiRefusalCategory"),
@@ -473,8 +601,10 @@ def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
             original_model=s.get("originalModel") or "",
             sidechain=bool(s.get("isSidechain")), refused_user_uuid=ru,
         )
-        ur = by_uuid.get(ru) if ru else None
-        if ur is None:
+        ur = resolved.get(ru) if isinstance(ru, str) else None
+        if not antecedents:
+            pass                            # the live guard reports counts, never messages
+        elif ur is None:
             ev.antecedent = "<refused uuid not in corpus>"
         elif ur.get("type") != "user":
             ev.antecedent = f"<{ur.get('type')}>"
@@ -484,7 +614,7 @@ def load_events(cwd_filter: str | None = None, sessions: set[str] | None = None,
             ev.antecedent_text = text[:4000]
             ev.antecedent_chars = len(text)
             ev.antecedent_sha, ev.antecedent_words, ev.antecedent_shape = fingerprint(text)
-            ev.antecedent_nsha = fingerprint(" ".join(text.split()))[0]
+            ev.antecedent_nsha = _sha12(" ".join(text.split()))
         a = assistant.get(ev.request_id) if ev.request_id else None
         if a is not None and not a.synthetic:
             ev.joined = True
@@ -660,7 +790,8 @@ def cmd_audit(args):
         f"{len(real_projects)} project dirs, events and turns agree"
         if not bad_e else f"events in non-projects: {sorted(bad_e)}")
     # ... and only one function may derive it, so the two cannot drift apart again.
-    me = open(os.path.abspath(__file__), errors="replace").read()
+    with open(os.path.abspath(__file__), errors="replace") as fh:
+        me = fh.read()
     # assembled, so this check does not match its own source line
     needle = "basename(os.path." + "dirname(f))"   # split so it misses its own line
     dup_attr = me.count(needle)
@@ -674,6 +805,7 @@ def cmd_audit(args):
     # are the sort of thing a later well-meaning edit would undo.
     # read the functions themselves: slicing the file by name would match the names
     # written here, in this check
+    import inspect                      # only the audit reads source, so only it pays for this
     guard_src = inspect.getsource(guard_message) + inspect.getsource(cmd_guard)
     chk("guard never feeds the model, only the user",
         "additionalContext" not in guard_src and "systemMessage" in guard_src,
@@ -1076,8 +1208,11 @@ def _fallback_outcomes(answered, events) -> dict:
 
 # ---------------------------------------------------------------- memory hygiene
 _QUOTED = re.compile(r'"([^"]{8,20000})"|`([^`\n]{8,20000})`|```[^\n]*\n(.*?)```', re.S)
-_LINE = re.compile(r"^[ \t>*-]*(.+?)[ \t]*$", re.M)
-_PARA = re.compile(r"(?:^[^\n]*\S[^\n]*(?:\n|$)){2,}", re.M)
+# Both written so each line has one way to match: "[^\n]*\S[^\n]*" and a lazy ".+?" before
+# a trailing check made the engine retry every split of a line -- quadratic in its length,
+# 5.6 s of a 10 s audit on memory files with 6,000-character lines.
+_LINE = re.compile(r"^[ \t>*-]*(.*[^ \t\n])[ \t]*$", re.M)
+_PARA = re.compile(r"(?:^[^\S\n]*\S[^\n]*(?:\n|$)){2,}", re.M)
 _MARK = re.compile(r"^[ \t]*(?:>[ \t]?|[-*][ \t]+)", re.M)
 
 
@@ -1112,7 +1247,7 @@ def _leak_spans(text: str, refused: set[str]) -> list[tuple[int, int, str, int]]
         if len(c) <= 20 or is_control(c):
             return None, 0
         for cand in (s.strip(), c):
-            d = fingerprint(cand)[0]
+            d = _sha12(cand)
             if d in refused:
                 return d, len(c)
         return None, 0
@@ -2129,6 +2264,17 @@ def cmd_bisect(args):
 # one session's transcript through the one parser, no corpus glob.
 
 GUARD_STATE = os.path.join(REPORT_DIR, "guard-state.json")   # legacy shared file, read to migrate
+GUARD_VERSION = 2
+GUARD_KEEP = 500            # per-session state files kept; the least recently used go first
+# The hook writes a clean copy itself only up to this size: a bigger one could outlast the
+# hook's timeout, and the warning matters more than the copy. Above it, the warning names
+# `refusectomy excise` instead.
+EXCISE_IN_HOOK_MAX = 512 << 20
+# A saved row's field types. State a hook reads on every turn end must never be able to
+# crash it, so anything that does not match is distrusted and recounted from the start.
+_ROW_KINDS = {"ref": (str, str, int, (str, type(None)), bool),     # ts, model, context, category, subagent
+              "evs": (str, (str, type(None)), bool, str),          # ts, category, fallback, model declined
+              "turn": (str, str, int)}                              # ts, model, context
 
 
 def _guard_path(sid: str) -> str:
@@ -2160,17 +2306,100 @@ def _guard_store(sid: str, state: dict) -> None:
     # never let a write failure break the user's turn
     try:
         path = _guard_path(sid)
-        os.makedirs(os.path.dirname(path), exist_ok=True)
+        d = os.path.dirname(path)
+        os.makedirs(d, exist_ok=True)
+        new = not os.path.exists(path)
         tmp = f"{path}.{os.getpid()}.tmp"
         with open(tmp, "w") as fh:
-            json.dump(state, fh)
+            json.dump(state, fh, separators=(",", ":"))
         os.replace(tmp, path)
-        olds = sorted(glob.glob(os.path.join(os.path.dirname(path), "*.json")),
-                      key=os.path.getmtime)
-        for f in olds[:-500]:
-            os.remove(f)
+        if new:             # a session's first state file is the only time their number grows
+            _guard_prune(d)
     except Exception:
         pass
+
+
+def _guard_prune(d: str) -> None:
+    """Keep the GUARD_KEEP most recently used session states; sweep temp files a hook that
+    was killed mid-write left behind."""
+    now, states = time.time(), []
+    for e in os.scandir(d):
+        try:
+            if e.name.endswith(".tmp"):
+                if now - e.stat().st_mtime > 3600:
+                    os.remove(e.path)
+            elif e.name.endswith(".json"):
+                states.append((e.stat().st_mtime, e.path))
+        except OSError:
+            continue
+    for _, p in sorted(states)[:-GUARD_KEEP]:
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+
+
+def _row_ok(row, kinds) -> bool:
+    return (isinstance(row, list) and len(row) == len(kinds)
+            and all(isinstance(v, k) for v, k in zip(row, kinds)))
+
+
+def _tail_sum(path: str, off: int) -> str:
+    """A checksum of the 64 bytes before `off`: a transcript rewritten under the same name
+    and inode reads differently there, which a size check alone cannot see."""
+    with open(path, "rb") as fh:
+        fh.seek(max(0, off - 64))
+        return hashlib.blake2s(fh.read(min(64, off)), digest_size=8).hexdigest()
+
+
+def _guard_resume(st: dict, files: list[str]) -> tuple[dict, dict]:
+    """(aggregates, offsets) to continue this session's count from -- or empty ones, read
+    from the start, when the saved state cannot be trusted: another version, a malformed
+    field, or a transcript replaced or rewritten since. Recounting is always safe: the
+    aggregates are keyed by request and warning record, so reading a line twice changes
+    nothing; the offsets only save the work."""
+    fresh: tuple[dict, dict] = ({"ref": {}, "evs": {}, "last": None, "main": None}, {})
+    if st.get("v") != GUARD_VERSION:
+        return fresh
+    try:
+        ref, evs, last, main = st["ref"], st["evs"], st.get("last"), st.get("main")
+        if not (isinstance(ref, dict) and all(_row_ok(r, _ROW_KINDS["ref"]) for r in ref.values())
+                and isinstance(evs, dict) and all(_row_ok(r, _ROW_KINDS["evs"]) for r in evs.values())
+                and all(x is None or _row_ok(x, _ROW_KINDS["turn"]) for x in (last, main))):
+            return fresh
+        offsets = {}
+        for f, (off, ino, dev, tail) in st["files"].items():
+            if f not in files:
+                continue
+            s = os.stat(f)
+            if not (isinstance(off, int) and 0 <= off <= s.st_size and (s.st_ino, s.st_dev) == (ino, dev)
+                    and _tail_sum(f, off) == tail):
+                return fresh
+            offsets[f] = off
+        return {"ref": dict(ref), "evs": dict(evs), "last": last, "main": main}, offsets
+    except Exception:
+        return fresh
+
+
+def _guard_merge(agg: dict, events, turnmap) -> None:
+    """Fold newly read turns and warning records into a session's aggregates, sanitised to
+    the types _ROW_KINDS promises."""
+    s = lambda v: v if isinstance(v, str) else ""                  # noqa: E731
+    cat = lambda v: v if isinstance(v, str) else None              # noqa: E731
+    later = lambda row, ts: row is None or _ts(ts) >= _ts(row[0])  # noqa: E731
+    for t in turnmap.values():
+        if t.synthetic or t.stop_reason is None:
+            continue
+        row = [s(t.ts), s(t.model), int(t.context_tokens)]
+        if later(agg["last"], row[0]):
+            agg["last"] = row
+        if not t.sidechain and later(agg["main"], row[0]):
+            agg["main"] = row
+        if t.stop_reason == "refusal":
+            agg["ref"][s(t.request_id) or s(t.uuid)] = row + [cat(t.category), bool(t.sidechain)]
+    for e in events:
+        agg["evs"][e.uuid or f"{e.request_id}|{e.ts}"] = [
+            s(e.ts), cat(e.category), bool(e.fallback_attempted), s(e.original_model)]
 
 
 def _ordinal(n: int) -> str:
@@ -2180,7 +2409,8 @@ def _ordinal(n: int) -> str:
 def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
                   prof: dict | None, resumed: bool = False,
                   fallback: tuple[str, str] | None = None, subagent_refusals: int = 0,
-                  clean_copy: str | None = None) -> str:
+                  clean_copy: str | None = None, new_subagent: int = 0,
+                  subagent_models: tuple = (), excise_note: str | None = None) -> str:
     """The warning text. Every statistic is read from profile.json or omitted.
 
     Same rule as the playbooks: this must degrade to naming the condition rather than
@@ -2196,24 +2426,34 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
     # say so when the API count is higher. A decline detected from stop_reason before
     # the harness has written its warning record has no event count yet; that is the
     # case worth being early about, so it is reported as such rather than rounded off.
-    n_shown = n_ev or n_req
+    # Subagents are counted apart: each runs from its own brief, gets no warning record,
+    # and a decline there is a separate request -- not the harness retrying one of ours.
+    n_main = max(0, n_req - subagent_refusals)
+    n_shown = n_ev or n_main or n_req
+    sub_only = bool(new_subagent) and not resumed
     if resumed:
         L = [f"refusectomy: this session already carries {n_shown} decline"
              f"{'s' if n_shown != 1 else ''}{cat}."]
+    elif sub_only:
+        L = [f"refusectomy: {new_subagent} subagent request{'s' if new_subagent != 1 else ''} "
+             f"declined{cat} — subagents get no warning record of their own."]
     else:
         L = [f"refusectomy: {_ordinal(n_shown)} decline in this session{cat}"
              + ("." if n_ev else
                 " — inside a subagent, which never gets a warning record."
                 if subagent_refusals and subagent_refusals >= n_req else
                 " — detected from stop_reason, no warning record yet.")]
-    if n_ev and n_req > n_ev:
-        L.append(f"  {n_req} refused API requests behind those {n_ev} notices "
+    if n_ev and n_main > n_ev:
+        L.append(f"  {n_main} refused API requests behind those {n_ev} notices "
                  f"(harness retries inside the declined turns).")
-    if subagent_refusals and n_ev:
-        L.append(f"  {subagent_refusals} of the refused requests came from subagents.")
+    if subagent_refusals:
+        on = ", ".join(sorted({m for m in subagent_models if m}))
+        L.append(f"  Subagents: {subagent_refusals} declined request"
+                 f"{'s' if subagent_refusals != 1 else ''} in this session"
+                 + (f", on {on}." if on else "."))
 
     ar, ao = p.get("p_after_refuse"), p.get("p_after_ok")
-    if ar and ao and ar[1] and ao[1] and ao[0]:
+    if ar and ao and ar[1] and ao[1] and ao[0] and not sub_only:
         pr, po = 100.0 * ar[0] / ar[1], 100.0 * ao[0] / ao[1]
         L.append(f"  P(next request also declines) = {pr:.0f}% on your corpus, against "
                  f"{po:.1f}% baseline ({pr/po:.0f}x).")
@@ -2223,6 +2463,8 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
         L.append("  You are resuming a context that has already been declined in, which is")
         L.append("  the same move as rephrasing in place. Start a new session and carry only")
         L.append("  the excerpt the next question needs.")
+    elif sub_only:
+        pass                    # nothing measured yet says what helps a declined subagent
     elif n_shown >= 2:
         L.append(f"  You are in a run. Longest observed here: {longest or '?'} turns. "
                  f"Rephrasing in place is what extends it.")
@@ -2238,6 +2480,8 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
     if clean_copy:
         L.append(f"  Clean copy, without the decline's debris: /resume {clean_copy}")
         L.append(f"  (or: claude --resume {clean_copy}) -- your messages and work are all in it.")
+    elif excise_note:
+        L.append(f"  Clean copy: {excise_note}")
     if ctx:
         L.append(f"  This session: {model or '?'} at {fmt_tok(ctx)} context.")
     if not p:
@@ -2592,8 +2836,9 @@ def cmd_report(args):
 def cmd_guard(args):
     """Stop-hook entry point: warn the human when this session has declined.
 
-    Silent unless the decline count for this session went up since the last turn, so a
-    clean session costs one file read and prints nothing at all.
+    Silent unless the decline count for this session went up since the last turn. It
+    reads only what was appended since its last run -- a turn's worth of bytes, not the
+    whole transcript -- so a long session costs the same per turn as a short one.
     """
     payload = {}
     if not args.no_stdin and not sys.stdin.isatty():
@@ -2625,49 +2870,123 @@ def cmd_guard(args):
     # Subagent transcripts sit beside the session's, under the PARENT's sessionId, and
     # never get a warning record of their own: read them or their declines are invisible.
     subs = sorted(glob.glob(os.path.join(os.path.splitext(path)[0], "subagents", "*.jsonl")))
-    events, turnmap, _ = load_events(sessions={sid}, files=[path] + subs)
-    turns = [t for t in turnmap.values()
-             if not t.synthetic and t.stop_reason is not None]
-    main_turns = [t for t in turns if not t.sidechain]
-    ref = [t for t in turns if t.stop_reason == "refusal"]
-    n_ref, n_ev = len(ref), len(events)
+    files = [path] + subs
+    st = _guard_load(sid)
+    agg, offsets = _guard_resume(st, files)
+    stamps = {}
+    for f in files:                      # identity before reading: a swap mid-read shows next time
+        try:
+            s = os.stat(f)
+            stamps[f] = (s.st_ino, s.st_dev)
+        except OSError:
+            pass
+    events, turnmap, _ = load_events(sessions={sid}, files=files, offsets=offsets,
+                                     antecedents=False)
+    _guard_merge(agg, events, turnmap)
+    files_state = {}
+    for f, off in offsets.items():
+        try:
+            files_state[f] = [off, *stamps[f], _tail_sum(f, off)]
+        except (KeyError, OSError):
+            continue
+    ref = agg["ref"]
+    n_ref, n_ev = len(ref), len(agg["evs"])
+    n_sub = sum(1 for r in ref.values() if r[4])
 
     # Two counts, kept apart. A decline the refusal fallback rescued leaves a warning
     # record and no refused turn (the harness retracts it); harness retries leave refused
     # turns with no record. Taking max() of the two let one rise unseen behind the other.
     # On resume nothing has risen, but resuming an already-declined context is the move
-    # the corpus is most emphatic about, so it is said once, at the point of decision.
-    resumed = str(payload.get("hook_event_name") or "") == "SessionStart"
-    st = _guard_load(sid)
+    # the corpus is most emphatic about, so it is said once, at the point of decision --
+    # and only on a resume: SessionStart also fires after a compaction, which is not one.
+    event = str(payload.get("hook_event_name") or "")
+    resumed = event == "SessionStart" and str(payload.get("source") or "resume") == "resume"
+    # A refusal that ends the turn is an API error, and an API error fires StopFailure
+    # instead of Stop -- whose output Claude Code ignores ("fire-and-forget"). So on that
+    # path nothing is printed: the decline is counted, the copy written, a desktop
+    # notification sent, and the in-app warning owed to the next Stop or SessionStart.
+    failure = event == "StopFailure"
     seen_ref, seen_ev = st.get("n", 0), st.get("ev", st.get("n", 0))
+    seen_sub = st.get("sub", 0) if isinstance(st.get("sub", 0), int) else 0
+    # Owed: True, a warning not yet shown; "excising", a copy that never finished (it
+    # outlived the hook's timeout), so the warning is owed and the copy is not retried.
+    owed = st.get("owed") if st.get("owed") in (True, "excising") else None
     stamp = dt.datetime.now(dt.timezone.utc).isoformat()
-    if not (n_ref or n_ev) or (n_ref <= seen_ref and n_ev <= seen_ev and not resumed):
-        if (n_ref or n_ev) and (n_ref, n_ev) != (seen_ref, seen_ev):
-            _guard_store(sid, {"n": n_ref, "ev": n_ev, "ts": stamp})
+    state = {"v": GUARD_VERSION, "n": n_ref, "ev": n_ev, "sub": n_sub, "ts": stamp,
+             "files": files_state, **agg}
+    rose = n_ref > seen_ref or n_ev > seen_ev
+    if not (n_ref or n_ev) or not (rose or (resumed or owed) and not failure):
+        if owed:
+            state["owed"] = owed         # nothing new: what is owed stays owed
+        if {k: v for k, v in state.items() if k != "ts"} != {k: v for k, v in st.items() if k != "ts"}:
+            _guard_store(sid, state)
         return 0
 
-    last = max(ref or turns, key=lambda t: _ts(t.ts)) if (ref or turns) else None
-    now = max(main_turns, key=lambda t: _ts(t.ts)).model if main_turns else ""
-    fbe = sorted((e for e in events if e.fallback_attempted), key=lambda e: _ts(e.ts))
-    latched = (fbe[0].original_model, now) if fbe else None
-    cats = [t.category for t in ref] + [e.category for e in events]
-    copy = None
+    new_sub = max(0, n_sub - seen_sub)
+    main_rose = n_ev > seen_ev or (n_ref - n_sub) > (seen_ref - seen_sub)
+    last = max(ref.values(), key=lambda r: _ts(r[0])) if ref else agg["last"]
+    now = agg["main"][1] if agg["main"] else ""
+    fbe = sorted((r for r in agg["evs"].values() if r[2]), key=lambda r: _ts(r[0]))
+    latched = (fbe[0][3], now) if fbe else None
+    cats = [r[3] for r in ref.values()] + [r[1] for r in agg["evs"].values()]
+    copy, note = None, None
     from refusectomy import excise
     if excise.enabled(getattr(args, "excise", False)):
-        try:      # excision is a convenience; it must never cost the warning
-            res = excise.make_clean_copy(path, sid)
-            copy = res["fork_session"] if res.get("written") else None
-        except Exception:
-            copy = None
-    msg = guard_message(n_ev, n_ref, cats, now or (last.model if last else ""),
-                        last.context_tokens if last else 0, load_profile(),
-                        resumed=resumed, fallback=latched,
-                        subagent_refusals=sum(1 for t in ref if t.sidechain), clean_copy=copy)
-    _guard_store(sid, {"n": n_ref, "ev": n_ev, "ts": stamp})
+        if owed == "excising":
+            note = "run `refusectomy excise` (making one outlasted the hook last time)"
+        elif os.path.getsize(path) > EXCISE_IN_HOOK_MAX:
+            note = "this session is too large to copy inside the hook: run `refusectomy excise`"
+        else:
+            # Saved first: if the copy outlives the hook's timeout, the next turn still
+            # owes this warning -- and does not try the same copy again.
+            _guard_store(sid, dict(state, owed="excising"))
+            try:      # excision is a convenience; it must never cost the warning
+                res = excise.make_clean_copy(path, sid, wait_s=3.0)
+                copy = res["fork_session"] if res.get("written") else None
+            except Exception:
+                copy = None
+    if failure:
+        _guard_store(sid, dict(state, owed=True))
+        if _notify_enabled():
+            cat = "/".join(sorted({c for c in cats if c}))
+            home = os.path.expanduser("~")
+            where = cwd if cwd != home and cwd.startswith(home + os.sep) else project_of(path)
+            where = where.replace(home, "~", 1) if where.startswith(home) else where
+            n_shown = n_ev or (n_ref - n_sub) or n_ref
+            what = ("Subagent declines" if new_sub and not main_rose
+                    else f"A decline ({_ordinal(n_shown)} in this session)")
+            lines = [f"{what} ended the turn in {where}" + (f" ({cat})" if cat else "") + "."]
+            if latched and all(latched) and latched[0] != latched[1]:
+                lines.append(f"Claude Code moved the session to {latched[1]} until /clear or /model.")
+            if copy:
+                lines.append(f"Clean copy: /resume {copy}")
+            from refusectomy.proxy import notify
+            notify("refusectomy", "\n".join(lines), wait_s=2.0)
+        return 0
+    msg = guard_message(n_ev, n_ref, cats, now or (last[1] if last else ""),
+                        last[2] if last else 0, load_profile(),
+                        resumed=resumed, fallback=latched, subagent_refusals=n_sub,
+                        clean_copy=copy, new_subagent=0 if main_rose else new_sub,
+                        subagent_models=tuple(r[1] for r in ref.values() if r[4]),
+                        excise_note=note)
+    _guard_store(sid, state)
 
     # systemMessage only: shown to the user, never added to the model's context.
     print(json.dumps({"systemMessage": msg, "suppressOutput": True}))
     return 0
+
+
+def _notify_enabled() -> bool:
+    """Desktop notifications from the hook: on unless REFUSECTOMY_NOTIFY=0 or
+    {"notify": false} in config.json. Only the StopFailure path uses them -- the one
+    moment Claude Code shows nothing a hook says."""
+    if os.environ.get("REFUSECTOMY_NOTIFY", "").lower() in ("0", "false", "no"):
+        return False
+    try:
+        with open(os.path.join(REPORT_DIR, "config.json")) as fh:
+            return json.load(fh).get("notify", True) is not False
+    except (OSError, ValueError, AttributeError):
+        return True
 
 
 def main(argv=None):

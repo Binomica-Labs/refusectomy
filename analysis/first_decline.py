@@ -23,14 +23,16 @@ import refusectomy.claude_code as rd
 def table(rows, title, min_n):
     print(f"\n== {title}")
     print(f"   {'model':<20}{'first declines':>16}{'per 100 req (95% CI)':>24}"
-          f"{'sessions':>10}{'declined':>9}{'by req 3':>9}")
+          f"{'sessions':>10}{'declined':>9}{'by req 3':>9}{'top sess':>9}")
     shown = 0
-    for m, d, n, lo, hi, ss, sd, ea in rows:
+    # The ninth column is how much of a model's requests one session supplies: a rate that
+    # is mostly one session is that session's rate, whatever its interval says.
+    for m, d, n, lo, hi, ss, sd, ea, top in rows:
         if n < min_n:
             continue
         shown += 1
         ci = f"{100 * d / n:.2f} ({100 * lo:.2f}-{100 * hi:.2f})"
-        print(f"   {m[:20]:<20}{f'{d}/{n}':>16}{ci:>24}{ss:>10}{sd:>9}{ea:>9}")
+        print(f"   {m[:20]:<20}{f'{d}/{n}':>16}{ci:>24}{ss:>10}{sd:>9}{ea:>9}{100 * top:>8.0f}%")
     if not shown:
         print(f"   (no model with {min_n}+ requests)")
 

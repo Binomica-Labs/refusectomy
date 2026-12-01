@@ -1,0 +1,590 @@
+"""Hardening: bounded memory, incremental reads, exact copies, strict framing, and the
+turn a refusal ends.
+
+Each test pins one property or one fixed bug, on synthetic fixtures written the way Claude
+Code writes them -- compact JSON, one record per line -- because the fast paths depend on
+that layout. The spaced fixtures elsewhere exercise the slow path every other layout takes.
+"""
+import http.client
+import http.server
+import json
+import os
+import re
+import shutil
+import socket
+import stat
+import sys
+import tempfile
+import threading
+import time
+import unittest
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
+import refusectomy.claude_code as rd  # noqa: E402
+from refusectomy import agents, excise, providers, proxy, watch  # noqa: E402
+from tests.test_claude_code import Base, user, asst, refusal, REFUSED, ts  # noqa: E402
+from tests.test_providers import read  # noqa: E402
+
+
+def compact(r) -> str:
+    """As JSON.stringify writes a record: no spaces, non-ASCII kept, lone surrogates escaped."""
+    s = json.dumps(r, separators=(",", ":"), ensure_ascii=False)
+    return re.sub("[\ud800-\udfff]", lambda m: "\\u%04x" % ord(m.group()), s)
+
+
+class Compact(Base):
+    def put(self, sid, records, mode="w", project=None):
+        d = os.path.join(rd.TRANSCRIPT_ROOT, project or self.proj)
+        os.makedirs(d, exist_ok=True)
+        path = os.path.join(d, sid + ".jsonl")
+        with open(path, mode, encoding="utf-8") as fh:
+            for r in records:
+                fh.write((r if isinstance(r, str) else compact(r)) + "\n")
+        return path
+
+    def declined(self, sid="s1"):
+        c = self.cwd
+        return self.put(sid, [user(sid, "u1", "start", 0, c), asst(sid, "r1", 1, c),
+                              user(sid, "u2", REFUSED, 2, c), asst(sid, "r2", 3, c, stop="refusal"),
+                              refusal(sid, "r2", 4, "u2", c), user(sid, "u3", "continue", 5, c),
+                              asst(sid, "r3", 6, c)])
+
+
+# ---------------------------------------------------------------- the parser
+
+class Parser(Compact):
+    def snapshot(self):
+        events, turns, _ = rd.load_events(None)
+        return ([(e.request_id, e.antecedent, e.antecedent_sha, e.joined, e.category) for e in events],
+                sorted((k, t.model, t.stop_reason, t.context_tokens, t.content_types) for k, t in turns.items()))
+
+    def test_the_byte_filters_read_exactly_what_a_full_parse_reads(self):
+        c = self.cwd
+        recs = [user("s1", "u1", "start", 0, c), asst("s1", "r1", 1, c),
+                dict(user("s1", "u2", "", 2, c), message={"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "t1", "content": "x" * 300_000}]}),
+                user("s1", "u3", REFUSED, 3, c), asst("s1", "r2", 4, c, stop="refusal"),
+                refusal("s1", "r2", 5, "u3", c), asst("s1", "r3", 6, c, model="m-old")]
+        self.write("s1", recs)                    # spaced: every line parsed in full
+        full = self.snapshot()
+        self.put("s1", recs)                      # Claude Code's layout: the filters apply
+        self.assertEqual(self.snapshot(), full)
+        self.assertEqual(full[0][0][1], "real user text")     # found by uuid in the second pass
+
+    def test_a_nested_user_type_never_hides_an_assistant_record(self):
+        r = {"parentUuid": None, "toolUseResult": {"type": "user"},
+             **asst("s1", "r1", 1, self.cwd, stop="refusal")}
+        self.put("s1", [r])
+        _, turns, _ = rd.load_events(None)
+        self.assertEqual([t.stop_reason for t in turns.values()], ["refusal"])
+
+    def test_offsets_read_only_new_lines_and_wait_for_a_partial_one(self):
+        path = self.put("s1", [asst("s1", "r1", 1, self.cwd)])
+        off = {}
+        _, turns, _ = rd.load_events(files=[path], offsets=off, antecedents=False)
+        self.assertEqual((list(turns), off[path]), (["r1"], os.path.getsize(path)))
+        line = compact(asst("s1", "r2", 2, self.cwd, stop="refusal"))
+        with open(path, "a") as fh:
+            fh.write(line[:25])                   # a writer caught mid-line
+        _, turns, _ = rd.load_events(files=[path], offsets=off, antecedents=False)
+        self.assertEqual(list(turns), [])
+        with open(path, "a") as fh:
+            fh.write(line[25:] + "\n")
+        _, turns, _ = rd.load_events(files=[path], offsets=off, antecedents=False)
+        self.assertEqual([t.stop_reason for t in turns.values()], ["refusal"])
+        self.assertEqual(off[path], os.path.getsize(path))
+
+    def test_a_refused_message_is_found_in_another_transcript(self):
+        c = self.cwd
+        self.put("s1", [asst("s1", "r1", 1, c, stop="refusal"), refusal("s1", "r1", 2, "u9", c)])
+        self.put("s0", [user("s1", "u9", REFUSED, 0, c)])
+        events, _, _ = rd.load_events(None)
+        self.assertEqual(events[0].antecedent, "real user text")
+
+    def test_invalid_utf8_reads_as_text_mode_would(self):
+        path = self.put("s1", [])
+        rec = compact(asst("s1", "r1", 1, self.cwd, stop="refusal")).encode().replace(b"m-new", b"m-\xffnew")
+        with open(path, "wb") as fh:
+            fh.write(rec + b"\n")
+        _, turns, _ = rd.load_events(None)
+        self.assertEqual(turns["r1"].model, "m-�new")
+
+
+# ---------------------------------------------------------------- the hook
+
+class Hook(Compact):
+    def hook(self, path, sid="s1", *flags, **payload):
+        rc, out = self.run_cli("guard", *flags, stdin=json.dumps(
+            {"session_id": sid, "transcript_path": path, "cwd": self.cwd, **payload}))
+        self.assertEqual(rc, 0)
+        return json.loads(out)["systemMessage"] if out.strip() else None
+
+    def state(self, sid="s1"):
+        with open(rd._guard_path(sid)) as fh:
+            return json.load(fh)
+
+    def test_each_turn_reads_only_what_was_appended(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)])
+        self.assertIsNone(self.hook(path))
+        size = os.path.getsize(path)
+        self.assertEqual(self.state()["files"][path][0], size)
+        self.put("s1", [user("s1", "u2", REFUSED, 2, c), asst("s1", "r2", 3, c, stop="refusal"),
+                        refusal("s1", "r2", 4, "u2", c)], mode="a")
+        seen, real = [], rd.load_events
+
+        def spy(*a, **kw):
+            seen.append(dict(kw.get("offsets") or {}))
+            return real(*a, **kw)
+        rd.load_events = spy
+        try:
+            self.assertIn("1st decline", self.hook(path))
+        finally:
+            rd.load_events = real
+        self.assertEqual(seen[0].get(path), size)          # resumed where the last turn ended
+        self.put("s1", [asst("s1", "r3", 5, c)], mode="a")
+        self.assertIsNone(self.hook(path))
+        self.assertEqual(self.state()["files"][path][0], os.path.getsize(path))
+
+    def test_a_transcript_rewritten_in_place_is_recounted_not_resumed(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u0", "p" * 5000, 0, c), user("s1", "u1", REFUSED, 1, c),
+                               asst("s1", "r1", 2, c, stop="refusal"), refusal("s1", "r1", 3, "u1", c)])
+        self.assertIsNotNone(self.hook(path))
+        # Same name and inode, longer, with three new declines all before the old end:
+        # resuming at the old offset would read none of them.
+        self.put("s1", [user("s1", "u5", REFUSED, 0, c)]
+                 + [asst("s1", f"x{i}", 1 + i, c, stop="refusal") for i in range(3)]
+                 + [refusal("s1", "x2", 5, "u5", c), user("s1", "u6", "q" * 12000, 6, c), asst("s1", "r9", 7, c)])
+        self.assertIsNotNone(self.hook(path))
+
+    def test_malformed_saved_state_is_recounted_never_fatal(self):
+        path = self.declined()
+        self.assertIsNotNone(self.hook(path))
+        later = "2099-01-01T00:00:00.000Z"            # newest, so a warning would render from it
+        for i, bad in enumerate(({"ref": {"r2": [later, "m", "not-an-int", "bio", False]}},
+                                 {"evs": {"e": [later, 5, True, "m"]}},
+                                 {"files": {path: [10 ** 12, 1, 2, "x"]}}, {"last": "nope"},
+                                 {"evs": []}, {"files": {path: "x"}})):
+            st = self.state()
+            with open(rd._guard_path("s1"), "w") as fh:
+                json.dump(dict(st, **bad), fh)
+            self.assertIsNone(self.hook(path), bad)        # recounted: nothing new, no crash
+            st = self.state()
+            with open(rd._guard_path("s1"), "w") as fh:
+                json.dump(dict(st, **bad), fh)
+            self.put("s1", [asst("s1", f"z{i}", 20 + i, self.cwd, stop="refusal")], mode="a")
+            self.assertIsNotNone(self.hook(path), bad)     # and a warning is still rendered from it
+
+    def test_a_compaction_is_not_a_resume(self):
+        path = self.declined()
+        self.assertIsNotNone(self.hook(path))
+        self.assertIsNone(self.hook(path, hook_event_name="SessionStart", source="compact"))
+        self.assertIn("already carries", self.hook(path, hook_event_name="SessionStart", source="resume"))
+
+    def test_subagent_declines_are_named_not_called_retries(self):
+        c = self.cwd                                    # as seen live: one rescued decline, then agents
+        path = self.put("s1", [user("s1", "u1", REFUSED, 0, c),
+                               refusal("s1", "r0", 1, "u1", c, orig="m-new", fallback="m-old"),
+                               asst("s1", "r1", 2, c, model="m-old")])
+        self.assertIn("1st decline", self.hook(path))
+        self.subagent("s1", "a1", [asst("s1", f"k{i}", 3 + i, c, model="m-old", stop="refusal") for i in range(2)])
+        msg = self.hook(path)
+        self.assertIn("2 subagent requests declined", msg)
+        self.assertIn("on m-old", msg)
+        self.assertNotIn("harness retries", msg)
+        self.assertNotIn("ABANDON", msg)
+
+    def test_a_session_too_large_to_copy_in_the_hook_names_the_command(self):
+        path = self.declined()
+        saved, rd.EXCISE_IN_HOOK_MAX = rd.EXCISE_IN_HOOK_MAX, 10
+        try:
+            msg = self.hook(path, "s1", "--excise")
+        finally:
+            rd.EXCISE_IN_HOOK_MAX = saved
+        self.assertIn("refusectomy excise", msg)
+        self.assertEqual(excise.ledger(), [])
+
+    def test_a_turn_a_refusal_ended_notifies_and_owes_the_warning(self):
+        path = self.declined()
+        sent, real = [], proxy.notify
+        proxy.notify = lambda title, line, wait_s=0: sent.append(line)
+        try:
+            self.assertIsNone(self.hook(path, hook_event_name="StopFailure", error="invalid_request"))
+            self.assertEqual(len(sent), 1)
+            self.assertNotIn(REFUSED, sent[0])
+            self.assertIs(self.state().get("owed"), True)
+            self.assertIsNone(self.hook(path, hook_event_name="StopFailure", error="rate_limit"))
+            self.assertEqual(len(sent), 1)                   # nothing new: no second notice
+            self.assertIn("1st decline", self.hook(path))     # the next Stop delivers it in-app
+            self.assertIsNone(self.hook(path))               # once
+        finally:
+            proxy.notify = real
+
+    def test_notifications_can_be_turned_off(self):
+        path = self.declined()
+        os.makedirs(rd.REPORT_DIR, exist_ok=True)
+        with open(os.path.join(rd.REPORT_DIR, "config.json"), "w") as fh:
+            json.dump({"notify": False}, fh)
+        sent, real = [], proxy.notify
+        proxy.notify = lambda title, line, wait_s=0: sent.append(line)
+        try:
+            self.hook(path, hook_event_name="StopFailure", error="invalid_request")
+        finally:
+            proxy.notify = real
+        self.assertEqual(sent, [])
+        self.assertIs(self.state().get("owed"), True)
+
+
+# ---------------------------------------------------------------- the copy
+
+def R(u, p, typ, **kw):
+    return {"parentUuid": p, "isSidechain": False, "type": typ, "uuid": u, "timestamp": ts(0),
+            "sessionId": "s1", **kw}
+
+
+def mixed():
+    """A session holding every kind of debris, laid out as Claude Code writes it."""
+    return [
+        R("u1", None, "user", message={"role": "user", "content": "start é  ok"}),
+        R("a1", "u1", "assistant", requestId="q1", message={"stop_reason": "end_turn", "content": [{"type": "text", "text": "fine"}]}),
+        R("u2", "a1", "user", message={"role": "user", "content": REFUSED}),
+        R("a2", "u2", "assistant", requestId="q2", message={"stop_reason": None, "content": [{"type": "tool_use", "id": "t1"}]}),
+        R("a3", "a2", "assistant", requestId="q2", message={"stop_reason": "refusal", "content": [{"type": "text", "text": "partial"}]}),
+        R("r1", "a3", "user", message={"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1"},
+                                                                {"type": "tool_result", "tool_use_id": "keep"}]}),
+        R("s1x", "r1", "system", subtype="model_refusal_no_fallback", requestId="q2"),
+        R("n1", "s1x", "assistant", requestId="q2", requestedModel="<synthetic>",
+          message={"stop_reason": "refusal", "content": [{"type": "text"}]}),
+        R("m1", "n1", "user", isMeta=True, message={"role": "user", "content": f"API Error: {rd.REFUSAL_NOTICE}"}),
+        R("t9", "m1", "attachment", attachment={"type": "queued_command", "commandMode": "task-notification",
+                                                 "prompt": "agent failed: Request ID: req_AGENT1"}),
+        R("t8", "t9", "attachment", attachment={"type": "queued_command", "commandMode": "task-notification",
+                                                 "prompt": "agent done: Request ID: req_OTHER \ud83d"}),
+        R("u3", "t8", "user", message={"role": "user", "content": "continue \ud83d"}),
+        R("a4", "u3", "assistant", requestId="q3", message={"stop_reason": "end_turn", "content": []}),
+        {"type": "queue-operation", "operation": "enqueue", "sessionId": "s1", "content": "x"},
+    ]
+
+
+class Copy(Compact):
+    def setUp(self):
+        super().setUp()
+        self.recs = mixed()
+        self.recs[0]["rate"] = 5e-07
+        # JSON.stringify writes 5e-7 where Python writes 5e-07: only a copy that keeps the
+        # source bytes keeps the former.
+        self.path = self.put("s1", [compact(r).replace("5e-07", "5e-7") for r in self.recs])
+        self.subagent("s1", "ag1", [asst("s1", "req_AGENT1", 1, self.cwd, stop="refusal")])
+
+    def test_the_streamed_copy_is_the_reference_plan(self):
+        res = excise.make_clean_copy(self.path, "s1")
+        self.assertTrue(res["written"], res["problems"])
+        got = excise._read(res["path"])
+        want, n = excise.excise_records(self.recs, "s1", res["fork_session"], {"req_AGENT1"})
+        self.assertEqual(got, want)
+        self.assertEqual(excise.verify(self.recs, got, {"req_AGENT1"}), [])
+        self.assertEqual([r.get("uuid") for r in got[1:]], ["u1", "a1", "u2", "r1", "t8", "u3", "a4", None])
+        self.assertEqual(res["removed"], n)
+
+    def test_every_untouched_line_is_the_source_bytes_but_for_the_session_id(self):
+        res = excise.make_clean_copy(self.path, "s1")
+        with open(self.path, "rb") as fh:
+            src = {json.loads(l).get("uuid"): l for l in fh}
+        with open(res["path"], "rb") as fh:
+            lines = fh.readlines()[1:]
+        swap = lambda l: l.replace(b'"sessionId":"s1"', b'"sessionId":"%s"' % res["fork_session"].encode())  # noqa: E731
+        untouched = [l for l in lines if json.loads(l).get("uuid") in ("u1", "a1", "u2", "u3", "a4", None)]
+        self.assertEqual(len(untouched), 6)
+        for l in untouched:
+            self.assertEqual(l, swap(src[json.loads(l).get("uuid")]))
+        self.assertIn(b"\\ud83d", b"".join(lines))          # a lone surrogate, escaped, not lost
+        self.assertIn(b'"rate":5e-7', lines[0])            # JavaScript's number, not Python's
+
+    def test_a_partial_last_line_stays_out_and_a_damaged_one_stays_in(self):
+        c = self.cwd
+        path = self.put("s2", [user("s2", "u1", REFUSED, 0, c), "{not json at all",
+                               asst("s2", "r1", 1, c, stop="refusal"), refusal("s2", "r1", 2, "u1", c),
+                               asst("s2", "r2", 3, c)])
+        partial = compact(asst("s2", "r3", 4, c))[:40]
+        with open(path, "a") as fh:
+            fh.write(partial)                              # a live writer mid-line
+        res = excise.make_clean_copy(path, "s2")
+        with open(res["path"], "rb") as fh:
+            body = fh.read()
+        self.assertIn(b"{not json at all\n", body)
+        self.assertNotIn(partial.encode(), body)
+        self.assertTrue(body.endswith(b"\n"))
+
+    def test_the_retry_note_is_known_by_its_flag_not_its_wording(self):
+        note = R("m9", "a4", "user", isMeta=True, refusalRetry=True, ownNote=True,
+                 message={"role": "user", "content": "reworded in some future version"})
+        child = R("u9", "m9", "user", message={"role": "user", "content": "next"})
+        fork, n = excise.excise_records(self.recs + [note, child], "s1", "new", {"req_AGENT1"})
+        self.assertNotIn("m9", [r.get("uuid") for r in fork])
+        self.assertEqual(next(r for r in fork if r.get("uuid") == "u9")["parentUuid"], "a4")
+        self.assertEqual(n["meta_notices"], 2)
+
+    def test_one_writer_per_session(self):
+        lock = os.path.join(rd.REPORT_DIR, "locks", "excise-s1.lock")
+        os.makedirs(os.path.dirname(lock), exist_ok=True)
+        with open(lock, "w") as fh:
+            fh.write(str(os.getpid()))                     # held by a live process: this one
+        res = excise.make_clean_copy(self.path, "s1", wait_s=0)
+        self.assertTrue(res.get("busy"))
+        self.assertFalse(res["written"])
+        if os.name == "posix":
+            with open(lock, "w") as fh:
+                fh.write("999999999")                      # a process that cannot exist
+            self.assertTrue(excise.make_clean_copy(self.path, "s1", wait_s=0)["written"])
+            self.assertFalse(os.path.exists(lock))
+
+    def test_a_failed_copy_leaves_no_temp_file_and_stale_ones_are_swept(self):
+        d = os.path.dirname(self.path)
+        old = os.path.join(d, "12345678-1234-1234-1234-123456789abc.jsonl.4242.tmp")
+        other = os.path.join(d, "notes.jsonl.4242.tmp")            # not ours by name
+        for p in (old, other):
+            with open(p, "w") as fh:
+                fh.write("x")
+            os.utime(p, (time.time() - 3600, time.time() - 3600))
+        real = excise._stream
+
+        def boom(path, out, *a):
+            out.write(b"half a copy")
+            raise OSError("disk full")
+        excise._stream = boom
+        try:
+            with self.assertRaises(OSError):
+                excise.make_clean_copy(self.path, "s1")
+        finally:
+            excise._stream = real
+        left = os.listdir(d)
+        self.assertEqual([n for n in left if n.endswith(".tmp")], ["notes.jsonl.4242.tmp"])
+
+    def test_a_damaged_ledger_line_costs_only_that_line(self):
+        first = excise.make_clean_copy(self.path, "s1")
+        with open(excise.ledger_path(), "a") as fh:
+            fh.write('{"ts": "a write cut sho')
+        with open(self.path, "a") as fh:
+            fh.write(compact(R("a5", "a4", "assistant", requestId="q5", message={"stop_reason": "end_turn"})) + "\n")
+        second = excise.make_clean_copy(self.path, "s1")
+        self.assertEqual([e["fork_session"] for e in excise.ledger()], [first["fork_session"], second["fork_session"]])
+        self.assertFalse(os.path.exists(first["path"]))      # retirement still works
+
+
+# ---------------------------------------------------------------- the watch
+
+class Tails(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.saved = (rd.TRANSCRIPT_ROOT, rd.REPORT_DIR)
+        rd.TRANSCRIPT_ROOT = os.path.join(self.tmp, "projects")
+        rd.REPORT_DIR = os.path.join(self.tmp, "state")
+
+    def tearDown(self):
+        rd.TRANSCRIPT_ROOT, rd.REPORT_DIR = self.saved
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_chunks_needles_and_an_oversized_line(self):
+        p = os.path.join(self.tmp, "log.jsonl")
+        t = watch.Tail(p, from_end=False, needles=(b"refusal",))
+        t.CHUNK, t.MAX_LINE = 7, 64
+        lines = [b'{"a":"refusal 1"}', b'{"b":"nothing"}', b'{"c":"' + b"z" * 200 + b' refusal"}', b'{"d":"refusal 2"}']
+        with open(p, "wb") as fh:
+            fh.write(b"\n".join(lines) + b"\n")
+        self.assertEqual(t.lines(), [lines[0], lines[3]])
+        self.assertLessEqual(len(t.rem), t.MAX_LINE)
+
+    def test_a_replaced_file_is_read_from_its_start(self):
+        p, q = os.path.join(self.tmp, "a.jsonl"), os.path.join(self.tmp, "b.jsonl")
+        with open(p, "wb") as fh:
+            fh.write(b'{"x":"refusal old"}\n')
+        t = watch.Tail(p, from_end=True, needles=(b"refusal",))
+        with open(q, "wb") as fh:
+            fh.write(b'{"y":"refusal new one"}\n{"y":"refusal new two"}\n')
+        os.replace(q, p)                                  # rotated: a new inode, and longer
+        self.assertEqual(t.lines(), [b'{"y":"refusal new one"}', b'{"y":"refusal new two"}'])
+
+    def cc(self, sid, rid):
+        d = os.path.join(rd.TRANSCRIPT_ROOT, "-p")
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, sid + ".jsonl"), "w") as fh:
+            fh.write(compact({"type": "assistant", "sessionId": sid, "requestId": rid, "requestedModel": "m",
+                              "timestamp": ts(0), "message": {"stop_reason": "refusal", "content": []}}) + "\n")
+        return os.path.join(d, sid + ".jsonl")
+
+    def test_a_fork_repeats_history_but_not_the_report(self):
+        self.cc("s1", "r1")
+        lines = []
+        w = watch.Watcher([a for a in agents.registry(self.tmp) if a.name == "claude-code"],
+                          since_minutes=10 ** 7, out=lines.append)
+        w.discover()
+        w.poll()
+        self.cc("s2", "r1")                               # a fork: same request, new session
+        w.discover()
+        w.poll()
+        self.assertEqual(sum("REFUSAL" in l for l in lines), 1)
+
+    def test_vanished_logs_are_dropped_and_cold_ones_checked_less_often(self):
+        hot, cold = self.cc("s1", "r1"), self.cc("s2", "r2")
+        os.utime(cold, (time.time() - 7200, time.time() - 7200))
+        w = watch.Watcher([a for a in agents.registry(self.tmp) if a.name == "claude-code"], out=lambda s: None)
+        w.discover()
+        w.poll()
+        self.assertEqual(w.tails[hot][1].due, 0.0)
+        self.assertGreater(w.tails[cold][1].due, time.time())
+        os.remove(hot)
+        w.discover()
+        self.assertNotIn(hot, w.tails)
+
+
+# ---------------------------------------------------------------- the wire
+
+class Wire(unittest.TestCase):
+    REFUSE = {"type": "message_delta", "delta": {"stop_reason": "refusal", "stop_details": {"category": "bio"}}}
+
+    def test_line_separators_inside_json_keep_the_event(self):
+        ev = dict(self.REFUSE, note="a b c\x85d\x1ce")
+        raw = ("data: " + json.dumps(ev, ensure_ascii=False) + "\n\n").encode()
+        for step in (1, 5, None):
+            self.assertEqual(read("anthropic", raw, "text/event-stream", step).kind, "refusal", step)
+
+    def test_multiline_data_with_any_line_ending_at_any_chunking(self):
+        a, b = '{"type":"message_delta",', '"delta":{"stop_reason":"refusal"}}'
+        for nl in ("\n", "\r\n", "\r"):
+            raw = f"event: message_delta{nl}data: {a}{nl}data: {b}{nl}{nl}".encode()
+            for step in (1, 2, 3, None):
+                self.assertEqual(read("anthropic", raw, "text/event-stream", step).kind, "refusal", (nl, step))
+
+    def test_an_oversized_event_is_unknown_and_the_stream_still_reads(self):
+        saved = providers.ResponseReader.MAX_EVENT
+        providers.ResponseReader.MAX_EVENT = 200       # past the padded event, not the refusal
+        try:
+            big = ("data: " + json.dumps({"type": "ping", "pad": "p" * 500}) + "\n\n").encode()
+            self.assertEqual(read("anthropic", big, "text/event-stream", 7).kind, "unknown")
+            tail = ("data: " + json.dumps(self.REFUSE) + "\n\n").encode()
+            self.assertEqual(read("anthropic", big + tail, "text/event-stream", 7).kind, "refusal")
+        finally:
+            providers.ResponseReader.MAX_EVENT = saved
+
+    def test_a_compressed_body_is_unknown_not_ok(self):
+        r = providers.ResponseReader("anthropic", "text/event-stream", "gzip")
+        r.feed(b"\x1f\x8b\x08\x00garbage")
+        o = r.close()
+        self.assertEqual((o.kind, o.reason), ("unknown", "content_encoding"))
+
+
+class Dying(http.server.BaseHTTPRequestHandler):
+    """Promises a long body, sends one event, and hangs up."""
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", "100000")
+        self.end_headers()
+        self.wfile.write(b'data: {"type":"message_start","message":{"id":"m","model":"x"}}\n\n')
+        self.wfile.flush()
+        self.close_connection = True
+
+
+def serve(srv):
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+class Framing(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.up = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Dying))
+        cls.signals = []
+        routes = {"anthropic": ("anthropic", f"http://127.0.0.1:{cls.up.server_address[1]}")}
+        cls.px = serve(proxy.ProxyServer(("127.0.0.1", 0), routes, cls.signals.append, timeout_s=10))
+        cls.port = cls.px.server_address[1]
+
+    @classmethod
+    def tearDownClass(cls):
+        for s in (cls.px, cls.up):
+            s.shutdown()
+            s.server_close()
+
+    def raw(self, request: bytes) -> bytes:
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            s.sendall(request)
+            return s.recv(4096)
+        finally:
+            s.close()
+
+    def test_hostile_or_ambiguous_framing_gets_400_at_once(self):
+        head = b"POST /anthropic/v1/messages HTTP/1.1\r\nHost: x\r\n"
+        for extra in (b"Content-Length: -1\r\n\r\n",         # read(-1): until the client gives up
+                      b"Content-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\nabc",
+                      b"Content-Length: 3\r\nContent-Length: 4\r\n\r\nabcd",
+                      b"Content-Length: 1e3\r\n\r\n",
+                      b"Transfer-Encoding: gzip\r\n\r\n"):
+            t0 = time.time()
+            self.assertIn(b" 400 ", self.raw(head + extra), extra)
+            self.assertLess(time.time() - t0, 2)
+
+    def test_a_body_past_the_cap_gets_413(self):
+        saved, proxy.MAX_REQUEST = proxy.MAX_REQUEST, 10
+        try:
+            got = self.raw(b"POST /anthropic/v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 11\r\n\r\n" + b"x" * 11)
+        finally:
+            proxy.MAX_REQUEST = saved
+        self.assertIn(b" 413 ", got)
+
+    def test_an_upstream_dying_mid_stream_is_recorded_and_not_passed_off_as_whole(self):
+        n = len(self.signals)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/anthropic/v1/messages", body="{}")
+        r = c.getresponse()
+        with self.assertRaises(http.client.IncompleteRead):
+            r.read()
+        c.close()
+        for _ in range(50):
+            if len(self.signals) > n:
+                break
+            time.sleep(0.02)
+        sig = self.signals[n]
+        self.assertEqual(sig["kind"], "error")
+        self.assertTrue(sig["reason"].startswith("upstream_"), sig)
+        self.assertEqual(sig["model"], "x")
+
+    def test_connections_past_the_cap_get_503(self):
+        srv = serve(proxy.ProxyServer(("127.0.0.1", 0), {}, lambda s: None, max_connections=1))
+        a = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+        b = None
+        try:
+            time.sleep(0.2)                                 # the first one holds the only slot
+            b = socket.create_connection(("127.0.0.1", srv.server_address[1]), timeout=5)
+            self.assertIn(b" 503 ", b.recv(200))
+        finally:
+            a.close()
+            if b:
+                b.close()
+            srv.shutdown()
+            srv.server_close()
+
+    def test_the_signal_log_is_private_and_rotates(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "signals.jsonl")
+            log = proxy.SignalLog(p)
+            log.MAX_BYTES = 200
+            for i in range(12):
+                log({"ts": "t", "i": i, "pad": "x" * 30})
+            self.assertEqual(stat.S_IMODE(os.stat(p).st_mode), 0o600)
+            self.assertTrue(os.path.exists(p + ".1"))
+            self.assertLessEqual(os.path.getsize(p), 200)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    unittest.main()

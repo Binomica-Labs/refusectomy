@@ -13,7 +13,8 @@ this module is provider-neutral.
 
 `ResponseReader` takes a response's bytes as they arrive -- server-sent events parsed
 incrementally, or a JSON body buffered up to a cap -- and keeps an `Outcome`: enums and
-identifiers only. Text never leaves the reader; the caller digests what it needs.
+identifiers only. Text never leaves the reader; the caller digests what it needs. Its
+memory is bounded: one event, or one capped body, at a time.
 """
 from __future__ import annotations
 
@@ -26,7 +27,10 @@ RANK = {k: i for i, k in enumerate(KINDS)}
 GEMINI_BLOCKS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "IMAGE_SAFETY",
                  "IMAGE_PROHIBITED_CONTENT"}
 GEMINI_RECITATION = {"RECITATION", "IMAGE_RECITATION"}
-_EVENT_END = re.compile(rb"(?:\r\n|\r|\n){2}")
+# Server-sent events end a line at CRLF, LF or CR -- and nowhere else. str.splitlines() also
+# splits at U+2028, U+0085 and friends, which JSON carries unescaped inside strings, so it
+# cut events apart and dropped them.
+_EOL = re.compile(rb"\r\n|\r|\n")
 
 
 @dataclass
@@ -157,38 +161,95 @@ INTERPRET = {"anthropic": _anthropic, "openai": _openai, "gemini": _gemini}
 
 
 class ResponseReader:
-    """Feed it a response's bytes as they arrive; `close()` returns the Outcome."""
+    """Feed it a response's bytes as they arrive; `close()` returns the Outcome.
 
-    MAX_BODY = 64 << 20
+    Server-sent events are parsed per the spec, one line at a time, so memory holds one
+    event at most; a JSON body is buffered up to MAX_BODY. Anything past a cap, or a body
+    still compressed despite the proxy asking for none, ends as "unknown" -- never as a
+    false "ok" that was not actually read.
+    """
 
-    def __init__(self, provider: str, content_type: str = ""):
+    MAX_BODY = 32 << 20
+    MAX_EVENT = 16 << 20       # one event's data; the largest real ones carry a whole response
+
+    def __init__(self, provider: str, content_type: str = "", content_encoding: str = ""):
         if provider not in INTERPRET:
             raise ValueError(f"unknown provider {provider!r}")
         self.outcome = Outcome(provider)
         self.sse = "event-stream" in (content_type or "").lower()
+        enc = (content_encoding or "").strip().lower()
+        self._encoded = enc not in ("", "identity")
         self._buf = bytearray()
+        self._data: list[bytes] = []       # data lines of the event being assembled
+        self._size = 0
+        self._skip_line = False            # inside a line longer than MAX_EVENT
         self._overflow = False
 
     def feed(self, chunk: bytes) -> None:
-        if self.sse:
-            self._buf += chunk
-            while True:
-                m = _EVENT_END.search(self._buf)
-                if not m:
-                    break
-                block = bytes(self._buf[:m.start()])
-                del self._buf[:m.end()]
-                self._event(block)
-        elif not self._overflow:
-            self._buf += chunk
-            if len(self._buf) > self.MAX_BODY:
-                self._overflow = True
-                self._buf = bytearray()
+        if self._encoded:
+            return
+        if not self.sse:
+            if not self._overflow:
+                self._buf += chunk
+                if len(self._buf) > self.MAX_BODY:
+                    self._overflow, self._buf = True, bytearray()
+            return
+        buf = self._buf
+        buf += chunk
+        start = 0
+        for m in _EOL.finditer(buf):
+            if m.group() == b"\r" and m.end() == len(buf):
+                break                      # maybe the first half of a CRLF split across chunks
+            self._line(buf, start, m.start())
+            start = m.end()
+        del buf[:start]
+        if len(buf) > self.MAX_EVENT:      # a line with no end in sight: drop it, not memory
+            buf.clear()
+            self._skip_line = self._overflow = True
+
+    def _line(self, buf: bytearray, a: int, b: int) -> None:
+        if self._skip_line:
+            self._skip_line = False        # this ends the oversized line
+            return
+        if a == b:
+            self._dispatch()
+            return
+        if buf[a:a + 1] == b":":
+            return                         # a comment
+        line = bytes(buf[a:b])
+        field, sep, value = line.partition(b":")
+        if field != b"data":
+            return                         # event / id / retry: the payload says it all
+        if sep and value[:1] == b" ":
+            value = value[1:]
+        self._size += len(value) + 1
+        if self._size > self.MAX_EVENT:
+            self._overflow = True
+            self._data, self._size = [], 0
+            return
+        self._data.append(value)
+
+    def _dispatch(self) -> None:
+        if not self._data:
+            return
+        payload = b"\n".join(self._data).strip()
+        self._data, self._size = [], 0
+        if payload and payload != b"[DONE]":
+            try:
+                self._json(json.loads(payload.decode("utf-8", "replace")))
+            except ValueError:
+                pass
 
     def close(self) -> Outcome:
-        if self.sse and self._buf.strip():
-            self._event(bytes(self._buf))
-        elif not self.sse and self._buf and not self._overflow:
+        if self._encoded:
+            if self.outcome.kind == "ok":
+                self.outcome.kind, self.outcome.reason = "unknown", "content_encoding"
+            return self.outcome
+        if self.sse:
+            if self._buf:                  # a last line with no line ending
+                self._line(self._buf, 0, len(self._buf) - (1 if self._buf.endswith(b"\r") else 0))
+            self._dispatch()               # lenient: a stream cut before its final blank line
+        elif self._buf and not self._overflow:
             try:
                 self._json(json.loads(self._buf.decode("utf-8", "replace")))
             except ValueError:
@@ -197,19 +258,6 @@ class ResponseReader:
             self.outcome.kind = "unknown"
         self._buf = bytearray()
         return self.outcome
-
-    def _event(self, block: bytes) -> None:
-        data = []
-        for line in block.decode("utf-8", "replace").splitlines():
-            if line.startswith("data:"):
-                v = line[5:]
-                data.append(v[1:] if v.startswith(" ") else v)
-        payload = "\n".join(data).strip()
-        if payload and payload != "[DONE]":
-            try:
-                self._json(json.loads(payload))
-            except ValueError:
-                pass
 
     def _json(self, ev) -> None:
         if isinstance(ev, list):          # Gemini's non-SSE stream is a JSON array

@@ -91,10 +91,12 @@ class Copies(Base):
 
     def test_writes_beside_the_source_and_never_touches_it(self):
         path = self.declined()
-        before = hashlib.sha256(open(path, "rb").read()).hexdigest()
+        with open(path, "rb") as fh:
+            before = hashlib.sha256(fh.read()).hexdigest()
         res = excise.make_clean_copy(path, "s1")
         self.assertTrue(res["written"])
-        self.assertEqual(hashlib.sha256(open(path, "rb").read()).hexdigest(), before)
+        with open(path, "rb") as fh:
+            self.assertEqual(hashlib.sha256(fh.read()).hexdigest(), before)
         self.assertEqual(os.path.dirname(res["path"]), os.path.dirname(path))
         with open(res["path"]) as fh:
             first = json.loads(fh.readline())
@@ -105,12 +107,20 @@ class Copies(Base):
     def test_retires_only_its_own_unresumed_copies(self):
         path = self.declined()
         first = excise.make_clean_copy(path, "s1")
+        again = excise.make_clean_copy(path, "s1")          # nothing new: that copy, not a second
+        self.assertEqual((again["fork_session"], again.get("reused")), (first["fork_session"], True))
+        self.assertTrue(os.path.exists(first["path"]))
+        with open(path, "a") as fh:                          # the session went on
+            fh.write(json.dumps(asst("s1", "r8", 8, self.cwd)) + "\n")
         second = excise.make_clean_copy(path, "s1")
-        self.assertFalse(os.path.exists(first["path"]))
-        with open(second["path"], "a") as fh:            # the user resumed it: it grew
+        self.assertNotEqual(second["fork_session"], first["fork_session"])
+        self.assertFalse(os.path.exists(first["path"]))      # an unresumed copy of ours: retired
+        with open(second["path"], "a") as fh:                # the user resumed it: it grew
             fh.write(json.dumps(asst(second["fork_session"], "r9", 9, self.cwd)) + "\n")
+        with open(path, "a") as fh:
+            fh.write(json.dumps(asst("s1", "r10", 10, self.cwd)) + "\n")
         third = excise.make_clean_copy(path, "s1")
-        self.assertTrue(os.path.exists(second["path"]))
+        self.assertTrue(os.path.exists(second["path"]))      # a resumed copy is a session now
         self.assertTrue(os.path.exists(third["path"]))
 
     def test_copied_history_is_credited_to_the_session_it_was_asked_in(self):
