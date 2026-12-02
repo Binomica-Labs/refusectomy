@@ -86,7 +86,8 @@ Only the debris of each decline:
 - the hidden notice Claude Code sends back to the model after a decline;
 - the results of tool calls made inside the declined response (anything they already changed
   on disk stays changed, and the summary says how many ran);
-- the completion notice of a declined background subagent, matched by request id;
+- the completion notice of a declined background subagent, matched by the agent and the
+  request it was declined on;
 - Refusectomy's own warnings and earlier `/excise` lines.
 
 A foreground subagent's decline stays, because it is the answer to the model's own tool call.
@@ -161,9 +162,11 @@ OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1     your-agent
 ```
 
 The proxy forwards each request's body unchanged over verified TLS and relays responses as
-they stream. It recognises Anthropic's `refusal` stop reason, OpenAI's content-filter finishes
-and refusals, and Gemini's safety finishes and blocked prompts. It doesn't intercept TLS, so
-agents that only talk to their vendor's own backend can't be proxied.
+they stream. It recognises Anthropic's `refusal` stop reason, OpenAI's content-filter finishes,
+refusals and policy errors, and Gemini's safety finishes and blocked prompts. It doesn't
+intercept TLS, so agents that only talk to their vendor's own backend can't be proxied.
+`--upstream openai:local=http://127.0.0.1:11434` adds a route: https to anywhere, plain http
+only to this machine.
 
 ## What the evidence says
 
@@ -185,8 +188,9 @@ These held on the corpus the tool was built on. `refusectomy profile` re-measure
 
 ## Privacy
 
-- Refused text is never printed. It is identified by a sha256 digest and a character shape;
-  `--verbatim` writes it to a file only you can read.
+- Refused text is never printed, beyond naming a bare control token such as `continue`. It is
+  identified by a sha256 digest and a character shape; `--verbatim` writes it to a file only
+  you can read.
 - Everything stays local: no telemetry, and no network traffic except the proxy forwarding your
   agent's own requests.
 - The proxy listens on loopback only and logs metadata only: no headers, bodies, query strings

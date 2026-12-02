@@ -38,9 +38,10 @@ to break; and a refusal that ends a turn is no longer missed.
   and what it never does.
 
 ### Found while using it
-- Installed from a folder, Claude Code copies the whole folder, ignored files included. A copy
-  no longer takes the `reports/` folder it was copied with for its state: that was a snapshot,
-  out of date at once.
+- The plugin keeps its state where the command-line tool does (`$REFUSECTOMY_HOME`, else the
+  platform's state folder), never in a `reports/` folder beside it. Claude Code copies a
+  folder it installs from, ignored files included, so such a folder was a stale snapshot; and
+  in a checkout it split one record in two, so one decline was told twice.
 - A refusal that ends a turn fires Claude Code's `StopFailure` hook event, not `Stop`, and
   Claude Code ignores what a hook prints there. So the warning never appeared at the moment it
   mattered most. Register the hook for `StopFailure` too (see the README). There it counts the
@@ -52,14 +53,14 @@ to break; and a refusal that ends a turn is no longer missed.
   in the main conversation. It is now removed, matched by the refused record's request id.
 
 ### Lighter
-Measured on a 313-transcript, 1.7 GB corpus:
+Measured on a 324-transcript, 1.7 GB corpus, both versions on the same day:
 
 | | 0.2.0 | 0.3.0 |
 |---|---|---|
-| hook, per turn, 118–143 MB session | 0.7–1.1 s, 170–265 MB | 0.08–0.13 s, 21 MB |
-| `profile` | 10.5 s, 2.05 GB | 4.7 s, 76 MB |
-| `audit` | 17.3 s, 2.05 GB | 5.7 s, 76 MB |
-| `excise`, 118 MB session | 1.3 s, 180 MB | 1.2 s, 38 MB |
+| hook, per turn, sessions of 144 MB, and of 119 MB with 109 MB of subagent logs | 0.55–0.89 s, 177–272 MB | 0.08 s, 21 MB |
+| `profile` | 9.4 s, 2.07 GB | 4.6 s, 74 MB |
+| `audit` | 15.0 s, 2.07 GB | 4.7 s, 74 MB |
+| `excise`, 119 MB session | 1.0 s, 186 MB | 1.0 s, 38 MB |
 
 - The transcript reader no longer keeps every record to look up refused messages. It parses
   only the lines that can matter, using byte tests that are never wrong when they rule a line
@@ -71,8 +72,9 @@ Measured on a 313-transcript, 1.7 GB corpus:
   (session id aside); before, every line was re-serialized.
 - `watch` reads logs in bounded chunks, parses only lines naming a refusal, checks logs idle for
   an hour every 5 s instead of every second, and drops logs that were deleted.
-- `audit`'s memory-file check used two regexes that were quadratic in line length. They are
-  rewritten, with identical matches.
+- `audit`'s memory-file check used regexes that were quadratic in line length. Whole lines are
+  no longer matched with one at all (a line of 24,000 blanks took 2.7 s), with identical
+  results on 200,000 fuzzed inputs.
 
 ### Harder to break
 An independent review of this release found ten problems, all fixed here. Each fix, like every
@@ -84,7 +86,7 @@ other in this release, has a test that fails when the bug is put back: 38 of 38.
   - It checks for free disk space first.
   - One writer per session, under a kernel lock that a killed holder cannot leave behind.
   - Asking again with nothing new returns the same copy, and `watch` reuses the copy the hook
-    already named rather than replacing it.
+    already named rather than replacing it, until a turn is added after it.
   - A session whose only decline was a background agent's now gets a copy.
   - A parent link that points ahead to removed debris stops the copy instead of dangling.
   - Claude Code's refusal-retry note is recognised by its flag, whatever its wording.
@@ -118,6 +120,70 @@ other in this release, has a test that fails when the bug is put back: 38 of 38.
     stream instead of a clean end.
   - At most 64 connections, and idle keep-alive connections time out.
   - The signal log is created 0600 and rotates.
+
+### Found in a pre-release audit
+Three more independent reviews (the engine and its hook; the copy and the plugin; the proxy,
+reader and watch) found 38 problems, all fixed here. Each fix has a test that fails on the
+code before it. Where a fix changes what a copy removes, it was checked against every declined
+session on record: the same decisions on all 135.
+
+- In Claude Code:
+  - After `/excise`, the window moves to the copy only from where `/excise` left it. A turn
+    that ended there in the meantime (the copy lacks it) asks for `/excise` again; a window
+    the person took to another session stays there; a newer `/excise` takes over.
+  - It finds Python as `py -3` where `python3` and `python` are only placeholders (Windows).
+  - Its manifest states the floor it really has (Python 3.9, not 3.10) and that it reaches
+    no network host.
+- The hook:
+  - One odd line in a transcript (an id that is not a string, nesting deeper than Python
+    3.9's parser goes) no longer silences it for the rest of the session.
+  - A decline is told once, even when its refused turn and its warning record are written
+    on either side of a turn's end.
+  - A first look at a huge session goes on over the next turns, from the offsets it saved,
+    instead of being cut off by the timeout every turn and saving none.
+  - Subagent logs nobody wrote to since cost a stat each per turn, not a read.
+  - Its per-session state is kept while in use and dropped after 30 days unused. By count,
+    500 scripted sessions evicted a long-lived one, which then warned of old declines again.
+  - A `profile.json` of an unexpected shape costs its figures, never the warning.
+  - The refusal-fallback latch is named only while it holds, and by the model it fell back
+    to: the person's own `/model` switch is not credited to it.
+  - A resumed session whose only declines were subagents' says so, and offers no `/excise`.
+  - As a settings hook with `--excise`: the copy a turn-ending decline was given is the copy
+    the warning names afterwards, and a copy still being written is not reported lost.
+- The clean copy:
+  - Claude Code's notice of a decline is matched by what it hangs off as well as its words. A
+    skill's body or a command's prompt that quotes the notice stays.
+  - A declined background agent's notice is matched by the agent and its failed status:
+    another agent's report that mentions the request id stays.
+  - A copy someone opened is never retired, though it is unchanged until they type.
+  - A copy is written to disk in full before it is named. No room for one is said as such.
+- Forensics:
+  - `trace` no longer prints a short refused message by default; only a bare control token
+    such as `continue` is named, as the README says. `--inline-chars N` asks for short ones.
+  - `session` reads the session named, wherever its transcript lives. Run from another
+    folder, it reported a declined session as clean, and `--live` could name another one.
+  - `report --category` keeps that category's requests, and counts them the same way in the
+    bundle, its JSON and the terminal.
+  - Session ids and folder names are never read as glob patterns: `--session '*'` could
+    name another project's session, and a config folder holding `[` found nothing.
+  - `refusectomy --cwd DIR excise` uses DIR; before `watch`, `proxy` or `agents` it is an error.
+  - `--include-synthetic`, which nothing ever read, is no longer offered.
+- Proxy:
+  - A terminal that stops reading (paused, or a pipe nobody drains) no longer stalls every
+    agent behind it: signals are shown from a thread of their own.
+  - A 103 Early Hints response is read past instead of relayed as the answer, which left the
+    agent waiting for a body that never came. HEAD, 204 and HTTP/1.0 are framed correctly.
+  - `--upstream` is checked at start: no credentials in the URL, a valid port, and plain
+    http only to this machine. Nothing a request raises goes unanswered.
+  - OpenAI's failed responses, error events and policy codes are read, and a body that would
+    not parse is `unknown`, never `ok`. A long event arriving in pieces is read in linear time.
+- `watch`:
+  - Declines from clients that name no session are not counted as one run, and one request
+    seen by both the proxy and a transcript is reported once.
+  - A log rewritten in place is read again, one poll reads at most 32 MB, and `--json
+    --notify` notifies.
+- Desktop notifications no longer load the proxy (32 ms on the path where a refusal has just
+  ended a turn), and on macOS non-ASCII text arrives intact.
 
 ## 0.2.0 — 2026-12-01
 
