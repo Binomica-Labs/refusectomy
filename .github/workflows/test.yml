@@ -18,7 +18,8 @@ permissions:
 jobs:
   test:
     name: unittest (Python ${{ matrix.python }})
-    runs-on: ubuntu-latest
+    # Python 3.9 has builds for Ubuntu 24.04 at the newest; ubuntu-latest has moved past it.
+    runs-on: ${{ matrix.python == '3.9' && 'ubuntu-24.04' || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:

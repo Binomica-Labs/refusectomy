@@ -46,7 +46,9 @@ class Metadata(unittest.TestCase):
 
     def test_every_python_claimed_is_one_ci_tests(self):
         claimed = re.findall(r'Python :: (3\.\d+)"', read("pyproject.toml"))
-        tested = re.findall(r"'(3\.\d+)'", read(os.path.join(".github", "workflows", "test.yml")))
+        matrix = re.search(r"^\s*python:\s*\[(.*?)\]", read(os.path.join(".github", "workflows", "test.yml")),
+                           re.M).group(1)
+        tested = re.findall(r"'(3\.\d+)'", matrix)
         floor = re.search(r'requires-python\s*=\s*">=(\d+\.\d+)"', read("pyproject.toml")).group(1)
         self.assertEqual(claimed, tested)
         self.assertEqual(claimed[0], floor)

@@ -294,11 +294,22 @@ class Launcher(unittest.TestCase):
                 fh.write(compact(r) + "\n")
         # Never the real state directory, whatever the launcher decides.
         self.env = {k: v for k, v in os.environ.items() if k != "REFUSECTOMY_HOME"}
+        # HOME and LOCALAPPDATA too: on macOS and Windows the default state folder is under
+        # them, not XDG_STATE_HOME, and a test must never write to the real one.
         self.env.update(CLAUDE_CONFIG_DIR=cfg, XDG_STATE_HOME=os.path.join(self.tmp, "xdg"),
+                        HOME=self.tmp, LOCALAPPDATA=self.tmp,
                         REFUSECTOMY_NOTIFY="0")
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def default_state(self):
+        """Where the engine keeps state by default on this platform, inside the test's home."""
+        if sys.platform == "darwin":
+            return os.path.join(self.tmp, "Library", "Application Support", "refusectomy")
+        if os.name == "nt":
+            return os.path.join(self.tmp, "refusectomy")
+        return os.path.join(self.tmp, "xdg", "refusectomy")
 
     def run_hook(self, env):
         payload = {"session_id": "s1", "transcript_path": self.transcript, "cwd": "/p",
@@ -318,7 +329,7 @@ class Launcher(unittest.TestCase):
     def test_state_goes_where_the_engine_puts_it_by_default(self):
         out = self.run_hook(self.env)
         self.assertIn("1st decline", out["systemMessage"])
-        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "xdg", "refusectomy", "guard", "s1.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.default_state(), "guard", "s1.json")))
 
     def test_a_reports_folder_beside_a_checkout_is_never_taken_for_the_state(self):
         # It once was, when the checkout had .git: then the plugin kept one record and the
@@ -326,7 +337,7 @@ class Launcher(unittest.TestCase):
         os.makedirs(os.path.join(self.plug, ".git"))
         os.makedirs(os.path.join(self.plug, "reports"))
         self.run_hook(self.env)
-        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "xdg", "refusectomy", "guard", "s1.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.default_state(), "guard", "s1.json")))
         self.assertEqual(os.listdir(os.path.join(self.plug, "reports")), [])
 
     def test_an_installed_copy_does_not_use_the_reports_it_was_copied_with(self):
@@ -334,7 +345,7 @@ class Launcher(unittest.TestCase):
         # there is a snapshot of the checkout's, so the state goes where it always goes.
         os.makedirs(os.path.join(self.plug, "reports"))
         self.run_hook(self.env)
-        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "xdg", "refusectomy", "guard", "s1.json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.default_state(), "guard", "s1.json")))
         self.assertEqual(os.listdir(os.path.join(self.plug, "reports")), [])
 
     def test_refusectomy_home_wins_over_a_reports_folder(self):
