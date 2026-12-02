@@ -15,7 +15,6 @@ Subcommands
   trace     one refusal in conversational context (the "moment")
   session   refusals in one session; --live for the session running right now
   remedy    the grounded remediation playbook for a category
-  bisect    replay a conversation prefix-by-prefix to isolate the trigger (needs credentials)
 
 Scope: this diagnoses over-refusal on legitimate work and applies documented remedies
 (model/effort choice, context hygiene, fallbacks where they apply, verification programs).
@@ -2217,35 +2216,6 @@ Where fallback applies (cyber / frontier_llm), opt in server-side rather than ha
     client.messages.create(..., betas=["server-side-fallback-2026-07-01"], fallbacks="default")""")
 
 
-def cmd_bisect(args):
-    print("bisect: replay a refused conversation prefix-by-prefix to isolate the trigger.\n")
-    have = any(os.environ.get(v) for v in
-               ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"))
-    ant = any(os.path.exists(os.path.expanduser(p)) for p in
-              ("~/.config/anthropic/", ))
-    if not have and not ant:
-        print("BLOCKED: no credentials on this machine.")
-        print("  checked: ANTHROPIC_API_KEY, ANTHROPIC_AUTH_TOKEN, ~/.config/anthropic/")
-        print("  the `ant` CLI is not installed, so there is no OAuth profile to read either.\n")
-        print("To enable:  export ANTHROPIC_API_KEY=...     (or install the `ant` CLI, `ant auth login`)\n")
-        print("Then bisect will, for a chosen refused session:")
-        print("  1. rebuild the message list up to the refused turn")
-        print("  2. binary-search over message prefixes, re-sending each to find the shortest")
-        print("     prefix that still returns stop_reason == 'refusal'")
-        print("  3. narrow within that turn, block by block")
-        print("  4. report the minimal context that reproduces it, plus a control run of the")
-        print("     same final question with no history\n")
-        print("Cost warning: each probe is a billed request, and these contexts run to 100k-400k")
-        print("tokens. A bisect over a 400k-token session is roughly log2(turns) full-price")
-        print("requests. Set --max-probes and start on your smallest refused session.")
-        print("\nNote: replay is diagnostic. It reports what reproduces a decline; it does not")
-        print("search for phrasings that get past one.")
-        return 2
-    print("credentials present — implement the probe loop before running against live API.")
-    print("(deliberately not auto-firing billed requests on a corpus this large)")
-    return 0
-
-
 # ---------------------------------------------------------------- live guard
 # The corpus says the single highest-leverage move is to abandon a session once it has
 # declined once, and that reacting to the decline notice *inside that same context* is
@@ -3140,11 +3110,6 @@ def main(argv=None):
                    help="with --surface mod: print this session's counts only; warn about "
                         "nothing and store nothing")
     s.set_defaults(fn=cmd_guard)
-
-    s = sub.add_parser("bisect", help="active replay to isolate the trigger (needs credentials)")
-    s.add_argument("--session")
-    s.add_argument("--max-probes", type=int, default=12)
-    s.set_defaults(fn=cmd_bisect)
 
     args = p.parse_args(argv)
     return args.fn(args) or 0

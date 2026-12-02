@@ -1,7 +1,7 @@
 """The `refusectomy` command.
 
 Forensics over Claude Code transcripts (scan, profile, trace, audit, session, remedy,
-report, bisect) is the engine in `refusectomy.claude_code`, reached unchanged. Three
+report) is the engine in `refusectomy.claude_code`, reached unchanged. Three
 commands work across agents: `watch` tails every supported agent's session logs live,
 `proxy` sits between any agent and its API and reads each response's stop reason as it
 streams, and `agents` says what each agent on this machine can and cannot report.
@@ -34,7 +34,6 @@ Claude Code (transcript forensics; --cwd DIR before the command limits to one pr
   excise     write a clean copy of a declined session -- the decline's debris removed, your
              messages and work kept -- to resume with /resume (--dry-run to preview)
   hook       hook entry points:  refusectomy hook claude-code [--excise]   (Stop / SessionStart)
-  bisect     active replay to isolate a trigger (needs API credentials)
 
 refusectomy COMMAND --help for each command's options.  refusectomy --version
 """

@@ -10,6 +10,23 @@
 
 By Sebastian S. Cocioba, Binomica Labs.
 
+> **Read this first.** Refusectomy is for legitimate work that a safety classifier declined by
+> mistake. The name refers to cutting a decline's leftovers out of a conversation, not to getting
+> around the decline.
+>
+> - It does not bypass, disable or weaken any safeguard. Every request still goes to the same
+>   models through the same classifiers.
+> - It never rewrites, hides or rephrases what you asked, never resends a declined request, and
+>   sends no requests of its own.
+> - `/excise` removes only Claude Code's records of a decline. Everything you asked stays, so if
+>   your content is what the classifier flags, the clean copy is declined again.
+> - If Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup) prohibits what you asked,
+>   this tool won't help and isn't meant to.
+> - Report declines you believe are mistaken to Anthropic: `refusectomy report` bundles the
+>   request ids for a support ticket.
+>
+> Refusectomy is independent and not affiliated with or endorsed by Anthropic.
+
 When a safety classifier declines legitimate work, the next request in that session is far
 more likely to be declined too. Refusectomy flags each decline as it happens, lets you continue
 in a clean copy of the session, and measures what actually helps, on your own transcripts. It
@@ -141,10 +158,10 @@ ANTHROPIC_BASE_URL=http://127.0.0.1:8787/anthropic  your-agent
 OPENAI_BASE_URL=http://127.0.0.1:8787/openai/v1     your-agent
 ```
 
-The proxy forwards requests unchanged over verified TLS and relays responses as they stream.
-It recognises Anthropic's `refusal` stop reason, OpenAI's content-filter finishes and refusals,
-and Gemini's safety finishes and blocked prompts. It doesn't intercept TLS, so agents that only
-talk to their vendor's own backend can't be proxied.
+The proxy forwards each request's body unchanged over verified TLS and relays responses as
+they stream. It recognises Anthropic's `refusal` stop reason, OpenAI's content-filter finishes
+and refusals, and Gemini's safety finishes and blocked prompts. It doesn't intercept TLS, so
+agents that only talk to their vendor's own backend can't be proxied.
 
 ## What the evidence says
 
@@ -172,8 +189,6 @@ These held on the corpus the tool was built on. `refusectomy profile` re-measure
   agent's own requests.
 - The proxy listens on loopback only and logs metadata only: no headers, bodies, query strings
   or text.
-- It only observes. It never rewrites or retries requests, and never searches for phrasings
-  that get past a classifier.
 - State and reports go in `$REFUSECTOMY_HOME`, or by default `~/.local/state/refusectomy`
   (Linux), `~/Library/Application Support/refusectomy` (macOS) or `%LOCALAPPDATA%\refusectomy`
   (Windows).

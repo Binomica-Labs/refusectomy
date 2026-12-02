@@ -26,6 +26,12 @@ to break; and a refusal that ends a turn is no longer missed.
   is in the clean copy, with none of the command's own lines in it. Each behaviour has a test
   that fails when it is put back wrong: 32 of 32.
 
+### Removed
+- `bisect`. It was a stub that never sent a request, but its plan was to replay declined
+  conversations against the API to isolate what triggers a decline. That is probing the
+  classifier, and this tool doesn't do it. The README now opens with what Refusectomy is for
+  and what it never does.
+
 ### Found while using it
 - Installed from a folder, Claude Code copies the whole folder, ignored files included. A copy
   no longer takes the `reports/` folder it was copied with for its state: that was a snapshot,
