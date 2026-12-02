@@ -42,9 +42,13 @@ it). In Claude Code, type:
 /plugin install refusectomy --marketplace Binomica-Labs/refusectomy
 ```
 
-Answer `y`, then press Enter to install it for all your projects. It is active immediately. If
-the session you install it in has already declined, the status line shows it within a couple
-of seconds.
+Answer `y`, then press Enter to install it for all your projects. It is active immediately in
+that window. If the session you install it in has already declined, the status line shows it
+within a couple of seconds.
+
+Claude Code windows that were already open don't load it: type `/reload-plugins` in each. The
+same goes after an update. Until you do, refusectomy names those windows from one it runs in,
+and tells you when one of them declines.
 
 When a session declines, a line in the transcript says so, and the status line keeps count:
 
@@ -66,6 +70,10 @@ Start fresh and bring only what the next step needs.
   plugin shows them, and sends a desktop notification as well.
 - It counts subagent declines separately. Claude Code doesn't warn about them.
 - Resuming a declined session reminds you once.
+- A window open from before it was installed or updated runs without it until
+  `/reload-plugins` there. From a window it does run in, it names each such window once, and
+  tells you (with a desktop notification) when one of them declines. `refusectomy agents`
+  lists them too.
 - Nothing it shows is sent to the model. Telling the model it was declined would feed the
   context that declined.
 - Each check reads only what the session added since the last one, so it costs the same in a
@@ -142,8 +150,10 @@ what the hook prints, so the hook sends a desktop notification and the warning f
 next turn end. Add `--excise` to the command to have it write a clean copy and name it for
 `/resume`.
 
-Once the plugin is installed, the hook can go. While both run, with the command-line tool at
-0.3.0 or later, each decline is reported once.
+Once every open window runs the plugin (new windows do; type `/reload-plugins` in older ones),
+the hook can go. A settings hook reaches every open window at once; a plugin doesn't, so
+removing the hook first leaves older windows with nothing watching them. While both run, with
+the command-line tool at 0.3.0 or later, each decline is reported once.
 
 ## Other agents
 

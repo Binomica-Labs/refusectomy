@@ -197,6 +197,28 @@ test('a clean copy that declined too points to /clear, never to another copy', a
   expect(seen.status.join(' ')).not.toContain('/excise')
 })
 
+test('a window refusectomy is not running in is told here, at a turn end and at a look', async ($, on) => {
+  const clock = mock.clock(on)
+  const line =
+    'refusectomy: 2 declines in the window in ~/x, with no warning: it started before refusectomy was installed or updated, so refusectomy is not running there. Type /reload-plugins in it.'
+  const seen = world(on, () => said({ refusectomy: { declines: 0 }, elsewhere: [{ text: line }, { text: 7 }, 'junk'] }))
+  const rows = mock.session(on)
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.logs).toEqual([line.replace(/^refusectomy: /, '')])
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await clock.advance(2_000)                  // the look a load makes
+  expect(seen.runs.at(-1)?.args).toContain('--peek')
+  expect(seen.logs).toHaveLength(2)
+  expect(rows.appended()).toHaveLength(0)     // for the person: nothing goes to the model
+  expect(seen.status).toEqual([undefined, undefined])
+})
+
+test('an elsewhere of the wrong shape shows nothing', async ($, on) => {
+  const seen = world(on, () => said({ elsewhere: 'not a list' }))
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.logs).toHaveLength(0)
+})
+
 test('an engine that fails or prints nonsense shows nothing and passes the event through', async ($, on) => {
   const outs: Out[] = [{ exitCode: 1, stdout: '' }, { exitCode: 0, stdout: 'not json' }, said({ systemMessage: 42 })]
   let out: Out = { exitCode: 1, stdout: '' }

@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.1 — 2026-12-02
+
+Windows that were open when the plugin was installed (or updated) are no longer left with
+nothing watching them.
+
+- Claude Code loads a plugin into a window when the window starts, or on `/reload-plugins`.
+  Installed while other windows were open, the plugin did not run in them. The README also
+  said the settings hook could go once the plugin was in, and a settings hook does reach
+  every open window at once. So those windows could decline with no warning, no status line
+  and no `/excise`. Found in use: a window open since the day before declined three times
+  that way.
+- Now, from every window the plugin runs in, it finds the open windows no refusectomy check
+  is running in. It reads Claude Code's own register of running windows, and a window counts
+  as unchecked once it has gone on writing for 20 minutes past its last check of any kind.
+  It names each such window once, and tells you of each decline there. A decline also gets a
+  desktop notification, since you may be looking at that window, not this one. It points you
+  to `/reload-plugins` there.
+- `refusectomy agents` lists the open Claude Code windows and the ones nothing is checking.
+- The README says to `/reload-plugins` in windows that were already open, and to keep a
+  settings hook until every window runs the plugin.
+
 ## 0.3.0 — 2026-12-02
 
 A Claude Code plugin that installs in one line and needs nothing copied; lighter and harder

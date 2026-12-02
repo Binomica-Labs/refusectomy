@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -482,3 +483,130 @@ class DeclinedAgain(Compact):
             {"session_id": "s1", "transcript_path": self.source, "cwd": self.cwd}))
         self.assertIn("/excise", json.loads(src)["systemMessage"])
         self.assertNotIn("copyDeclined", json.loads(src)["refusectomy"])
+
+
+class Elsewhere(Compact):
+    """Windows refusectomy is not running in: open before the plugin was installed or updated.
+    Each is told once from a window it does run in, and its declines are watched from there."""
+
+    def setUp(self):
+        super().setUp()
+        self.sent, self.real = [], desktop.notify
+        desktop.notify = lambda title, line, wait_s=0: self.sent.append(line)
+        self.reg = os.path.join(os.path.dirname(rd.TRANSCRIPT_ROOT), "sessions")
+        os.makedirs(self.reg)
+        self.kids = []
+        c = self.cwd
+        self.here = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)])
+        self.there = self.put("s2", [user("s2", "v1", "a", 0, c), asst("s2", "q1", 1, c),
+                                     user("s2", "v2", REFUSED, 2, c), asst("s2", "q2", 3, c, stop="refusal"),
+                                     refusal("s2", "q2", 4, "v2", c), user("s2", "v3", "continue", 5, c),
+                                     asst("s2", "q3", 6, c, stop="refusal"), refusal("s2", "q3", 7, "v3", c)])
+
+    def tearDown(self):
+        desktop.notify = self.real
+        for k in self.kids:
+            k.kill()
+            k.wait()
+        super().tearDown()
+
+    def window(self, sid, started_s_ago=3600, alive=True, **extra):
+        """A running Claude Code window, as its register records it."""
+        kid = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        self.kids.append(kid)
+        if not alive:
+            kid.kill()
+            kid.wait()
+        rec = {"pid": kid.pid, "sessionId": sid, "cwd": self.cwd, "kind": "interactive",
+               "startedAt": int((time.time() - started_s_ago) * 1000), "version": "2.1.334"}
+        if os.path.exists(f"/proc/{kid.pid}/stat"):
+            with open(f"/proc/{kid.pid}/stat") as fh:
+                rec["procStart"] = fh.read().rsplit(")", 1)[1].split()[19]
+        rec.update(extra)
+        with open(os.path.join(self.reg, f"{kid.pid}.json"), "w") as fh:
+            json.dump(rec, fh)
+        return kid
+
+    def check(self, *flags, sid="s1", path=None, **payload):
+        rc, out = self.run_cli("guard", *flags, stdin=json.dumps(
+            {"session_id": sid, "transcript_path": path or self.here, "cwd": self.cwd, **payload}))
+        self.assertEqual(rc, 0)
+        return json.loads(out) if out.strip() else {}
+
+    @unittest.skipUnless(os.name == "posix", "the register is read on POSIX only")
+    def test_open_windows_are_read_from_claude_codes_register(self):
+        live = self.window("s2")
+        self.window("s3", alive=False)                         # its process is gone
+        self.window("s4", kind="sdk")                          # not a window anyone types in
+        with open(os.path.join(self.reg, "999.json"), "w") as fh:
+            fh.write("{not json")
+        if os.path.exists("/proc/self/stat"):                  # a pid reused by another process
+            self.window("s5", procStart="1")
+        self.assertEqual([(w["pid"], w["session"]) for w in rd.open_sessions()], [(live.pid, "s2")])
+
+    @unittest.skipUnless(os.name == "posix", "the register is read on POSIX only")
+    def test_a_window_it_is_not_running_in_is_told_once_and_then_each_new_decline(self):
+        self.window("s2")
+        out = self.check("--surface", "mod", hook_event_name="SessionStart", source="startup")
+        (w,) = out["elsewhere"]
+        self.assertIn("2 declines in the window in", w["text"])
+        self.assertIn("/reload-plugins", w["text"])
+        self.assertNotIn(REFUSED, json.dumps(out))
+        self.assertEqual(len(self.sent), 1)                    # it declined unseen: a notification
+        self.assertNotIn("elsewhere", self.check("--surface", "mod"))   # told once
+        self.put("s2", [user("s2", "v4", "go on", 8, self.cwd), asst("s2", "q4", 9, self.cwd, stop="refusal"),
+                        refusal("s2", "q4", 10, "v4", self.cwd)], mode="a")
+        (w,) = self.check("--surface", "mod")["elsewhere"]
+        self.assertIn("a new decline in the window in", w["text"])
+        self.assertIn("3rd so far", w["text"])
+        self.assertEqual(len(self.sent), 2)
+
+    @unittest.skipUnless(os.name == "posix", "the register is read on POSIX only")
+    def test_a_window_with_no_declines_is_still_told_once_without_a_notification(self):
+        c = self.cwd
+        self.put("s3", [user("s3", "w1", "a", 0, c), asst("s3", "x1", 1, c)])
+        self.window("s3")
+        (w,) = self.check("--surface", "mod")["elsewhere"]
+        self.assertIn("started before refusectomy was installed or updated", w["text"])
+        self.assertEqual(self.sent, [])
+
+    @unittest.skipUnless(os.name == "posix", "the register is read on POSIX only")
+    def test_a_window_it_runs_in_a_new_one_and_this_one_are_not_told(self):
+        self.window("s2")
+        self.check("--surface", "mod", sid="s2", path=self.there)   # the plugin runs there too
+        self.window("s3", started_s_ago=5)                     # just started: its check comes
+        self.window("s1")                                      # this very session
+        self.assertNotIn("elsewhere", self.check("--surface", "mod"))
+
+    @unittest.skipUnless(os.name == "posix", "the register is read on POSIX only")
+    def test_a_window_checked_lately_is_not_called_unwatched_though_unmarked(self):
+        # Just after an update nothing is marked yet; a window whose check keeps up with its
+        # transcript (the plugin's, an older engine's, a settings hook's) is watched.
+        self.window("s2")
+        self.check(sid="s2", path=self.there)               # a settings hook's check there
+        self.assertNotIn("elsewhere", self.check("--surface", "mod"))
+        hours_ago = time.time() - 3 * 3600                  # ...but none for hours since:
+        os.utime(rd._guard_path("s2"), (hours_ago, hours_ago))
+        self.assertIn("elsewhere", self.check("--surface", "mod"))
+
+    @unittest.skipUnless(os.name == "posix", "the register is read on POSIX only")
+    def test_a_settings_hook_neither_marks_nor_looks(self):
+        self.window("s2")
+        self.check()
+        self.assertFalse(os.path.exists(rd._watched_path("s1")))
+        self.assertEqual(self.sent, [])
+        self.check("--surface", "mod", "--peek", "--no-stdin", "--session", "s1")
+        self.assertTrue(os.path.exists(rd._watched_path("s1")))   # a look at load marks it
+
+    @unittest.skipUnless(os.name == "posix", "the register is read on POSIX only")
+    def test_agents_names_the_windows_the_plugin_is_not_running_in(self):
+        from refusectomy import agents
+        self.window("s2")
+        self.window("s1")
+        self.check("--surface", "mod")                     # the plugin runs for s1
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            agents.windows()
+        self.assertIn("Claude Code windows open now: 2; refusectomy is checking 1 of them.", out.getvalue())
+        self.assertIn("(session s2)", out.getvalue())
+        self.assertNotIn("(session s1)", out.getvalue())

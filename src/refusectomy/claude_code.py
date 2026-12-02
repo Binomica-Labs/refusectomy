@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import argparse
 import collections
+import contextlib
 import datetime as dt
 import functools
 import glob
@@ -2466,6 +2467,39 @@ def _guard_merge(agg: dict, events, turnmap) -> None:
             cat(e.request_id), s(e.fallback_model)]
 
 
+def _guard_read(sid: str, path: str, st: dict) -> tuple[dict, dict, bool, bool]:
+    """What a session's transcripts gained since saved state `st`, read incrementally:
+    (aggregates, files state to save, keys_ok, partial). See _guard_resume for keys_ok;
+    partial means the read budget stopped it before the end."""
+    # Subagent transcripts sit beside the session's, under the PARENT's sessionId, and
+    # never get a warning record of their own: read them or their declines are invisible.
+    files = [path] + sorted(_under(os.path.splitext(path)[0], "subagents", "*.jsonl"))
+    agg, offsets, keys_ok, untouched = _guard_resume(st, files)
+    reading = [f for f in files if f not in untouched]
+    stamps = {}
+    for f in reading:                    # identity before reading: a swap mid-read shows next time
+        try:
+            s = os.stat(f)
+            stamps[f] = (s.st_ino, s.st_dev, s.st_mtime_ns)
+        except OSError:
+            pass
+    began = dict(offsets)
+    events, turnmap, _ = load_events(sessions={sid}, files=reading, offsets=offsets,
+                                     antecedents=False, budget=GUARD_READ_BUDGET)
+    partial = sum(offsets.get(f, 0) - began.get(f, 0) for f in reading) >= GUARD_READ_BUDGET
+    _guard_merge(agg, events, turnmap)
+    files_state = {f: st["files"][f] for f in untouched}
+    for f, off in offsets.items():
+        if f in untouched:
+            continue
+        try:
+            ino, dev, mtime = stamps[f]
+            files_state[f] = [off, ino, dev, _tail_sum(f, off), mtime]
+        except (KeyError, OSError):
+            continue
+    return agg, files_state, keys_ok, partial
+
+
 def _guard_settle(sid: str, copy: str | None) -> None:
     """After a copy made on the turn a refusal ended: only what that run decided changes,
     on the state as it is now. Claude Code does not wait for that hook, so the next turn's
@@ -2479,6 +2513,182 @@ def _guard_settle(sid: str, copy: str | None) -> None:
     if copy:
         cur["copy"] = copy
     _guard_store(sid, cur)
+
+
+# ---------------------------------------------------------------- windows it is not in
+# Claude Code loads a plugin into a window when the window starts (or on /reload-plugins).
+# Installed or updated while other windows are open, it does not run in them -- and a
+# settings hook, which reaches every window at once, was what the README said could go once
+# the plugin was in. Those windows then declined with nothing watching: no warning, no
+# status line, no /excise. So each run of the plugin's check marks its session as watched,
+# and from every window it does run in, open sessions without that mark are found in Claude
+# Code's own register of running windows, said once, and their declines watched from there.
+
+# A window counts as unwatched only once it has gone on writing this long past its last
+# check. Every check (the plugin's, or a settings hook's) rewrites the session's state as the
+# turn ends, so a watched window is never this far behind -- unless one turn runs longer,
+# which matters only until it ends and its window marks itself. A newly updated engine has
+# marked nothing yet: without this, its first look would call every other window unwatched.
+ELSEWHERE_QUIET_S = 20 * 60
+
+
+def _watched_path(sid: str) -> str:
+    return os.path.join(REPORT_DIR, "watched", re.sub(r"[^A-Za-z0-9_.-]", "_", sid)[:200])
+
+
+def _mark_watched(sid: str) -> None:
+    """The plugin has run for this session (in whichever window holds it)."""
+    try:
+        p = _watched_path(sid)
+        new = not os.path.exists(p)
+        if new:
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+        with open(p, "a"):
+            pass
+        os.utime(p)
+        if new:                       # the only time their number grows
+            now = time.time()
+            for e in os.scandir(os.path.dirname(p)):
+                with contextlib.suppress(OSError):
+                    if now - e.stat().st_mtime > GUARD_TTL_S:
+                        os.remove(e.path)
+    except OSError:
+        pass
+
+
+def _alive(pid: int, proc_start) -> bool:
+    """Whether `pid` is running and is the process Claude Code registered: where Linux says
+    when a process started, it must match, so a reused pid is not taken for the window."""
+    if os.name != "posix":
+        return False                  # os.kill(pid, 0) ends a process on Windows: never ask
+    try:
+        os.kill(pid, 0)
+    except OSError:                   # gone, or another user's
+        return False
+    if isinstance(proc_start, str) and proc_start.isdigit():
+        try:
+            with open(f"/proc/{pid}/stat") as fh:
+                return fh.read().rsplit(")", 1)[1].split()[19] == proc_start
+        except (OSError, IndexError):
+            pass
+    return True
+
+
+def open_sessions() -> list[dict]:
+    """Interactive Claude Code sessions open on this machine now, from Claude Code's own
+    register of running windows (<config dir>/sessions/<pid>.json): their pid, current
+    session, folder and start. A record of any unexpected shape counts as none."""
+    d = os.path.join(os.path.dirname(TRANSCRIPT_ROOT), "sessions")
+    out = []
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(d, name)) as fh:
+                r = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(r, dict):
+            continue
+        pid, sid = r.get("pid"), r.get("sessionId")
+        if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0 and _plain_id(sid)):
+            continue
+        if r.get("kind", "interactive") != "interactive" or not _alive(pid, r.get("procStart")):
+            continue
+        started = r.get("startedAt")
+        out.append({"pid": pid, "session": sid, "cwd": _str(r.get("cwd")) or "",
+                    "started": started / 1000 if isinstance(started, (int, float)) else None})
+    return out
+
+
+def _short_home(path: str) -> str:
+    home = os.path.expanduser("~")
+    return "~" + path[len(home):] if path == home or path.startswith(home + os.sep) else path
+
+
+def unwatched_windows(current: str | None = None) -> list[tuple[dict, str]]:
+    """Open windows no refusectomy check is running in, with their transcripts: no mark of
+    the plugin, and written to for ELSEWHERE_QUIET_S past their last check of any kind."""
+    out, now = [], time.time()
+    for w in open_sessions():
+        sid = w["session"]
+        if sid == current or os.path.exists(_watched_path(sid)):
+            continue
+        path = session_transcript(sid, w["cwd"] or None)
+        if path is None:
+            continue
+        try:
+            written = os.path.getmtime(path)
+        except OSError:
+            continue
+        try:
+            checked = os.path.getmtime(_guard_path(sid))
+        except OSError:
+            checked = w["started"] if w["started"] is not None else now
+        if written - checked > ELSEWHERE_QUIET_S:
+            out.append((w, path))
+    return out
+
+
+def _elsewhere(current: str) -> list[dict]:
+    """What to tell, from a window refusectomy runs in, about open sessions it is not
+    running in: each the first time it is seen (with the declines it has had unwatched), and
+    then each new decline there. Read incrementally, with state of its own per session, under
+    a lock, so two windows looking at once tell it once."""
+    from refusectomy import excise
+    out = []
+    for w, path in unwatched_windows(current):
+        sid = w["session"]
+        with excise._lock(f"elsewhere-{sid}", 0) as held:
+            if not held:
+                continue              # another window is looking at it right now
+            key = f"elsewhere-{sid}"
+            st = _guard_load(key)
+            agg, files_state, keys_ok, partial = _guard_read(sid, path, st)
+            ref = agg["ref"]
+            n_sub = sum(1 for r in ref.values() if r[4])
+            mains = {k for k, r in ref.items() if not r[4]}
+            declines = len(agg["evs"]) or len(mains)
+            first = not st
+            if partial:
+                fresh = 0             # a recount part-way: nothing is news until it is through
+            elif keys_ok and not first:
+                # One decline, one count: its warning record and its refused turn name the
+                # same request.
+                told = set(st["ref"]) | {r[4] for r in st["evs"].values() if r[4]}
+                fresh = len({r[4] or k for k, r in agg["evs"].items() if k not in st["evs"] and r[4] not in told}
+                            | {k for k in mains if k not in told})
+            else:
+                fresh = max(0, declines - (st.get("ev") or 0)) if not first else declines
+            state = {"v": GUARD_VERSION, "n": len(ref), "ev": len(agg["evs"]), "sub": n_sub,
+                     "ts": dt.datetime.now(dt.timezone.utc).isoformat(), "files": files_state, **agg}
+            if partial:
+                state.update(partial=True, n=st.get("n", 0), ev=st.get("ev", 0), sub=st.get("sub", 0))
+            _guard_store(key, state)
+        if first or fresh:
+            out.append({"session": sid, "cwd": _short_home(w["cwd"]), "declines": declines,
+                        "fresh": fresh, "first": first})
+    return out
+
+
+def elsewhere_message(w: dict) -> str:
+    """The person's line about a window refusectomy is not running in."""
+    where = f"the window in {w['cwd']}" if w.get("cwd") else "another open window"
+    n = w.get("fresh") or 0
+    if n and w.get("first"):
+        return (f"refusectomy: {n} decline{'s' if n != 1 else ''} in {where}, with no warning: it "
+                f"started before refusectomy was installed or updated, so refusectomy is not "
+                f"running there. Type /reload-plugins in it.")
+    if n:
+        return (f"refusectomy: {'a new decline' if n == 1 else f'{n} new declines'} in {where} "
+                f"({_ordinal(w['declines'])} so far), with no warning: refusectomy is not running "
+                f"there. Type /reload-plugins in it.")
+    return (f"refusectomy: {where} started before refusectomy was installed or updated, so "
+            f"refusectomy is not running there. Type /reload-plugins in it.")
 
 
 def _ordinal(n: int) -> str:
@@ -2974,38 +3184,32 @@ def cmd_guard(args):
     # silence is the right answer instead.
     if path is None and not named:
         sid, path = newest_session(cwd)
+    # The Claude Code plugin (--surface mod) shows what this prints itself, StopFailure
+    # included, raises its own notification, and makes a clean copy when /excise asks.
+    mod = getattr(args, "surface", "hook") == "mod"
+    # From a window the plugin runs in: mark this session watched, and look at open windows
+    # it is not running in (see _elsewhere). Never at the cost of this window's own check.
+    elsewhere: list = []
+    if mod and _plain_id(sid):
+        _mark_watched(sid)
+        try:
+            elsewhere = _elsewhere(sid)
+        except Exception:
+            elsewhere = []
+        _notify_elsewhere(elsewhere)
+
+    def reply(out: dict) -> None:
+        if elsewhere:
+            out["elsewhere"] = [dict(w, text=elsewhere_message(w)) for w in elsewhere]
+        print(json.dumps(out))
+
     if not (sid and path):
+        if elsewhere:
+            reply({})
         return 0
 
-    # Subagent transcripts sit beside the session's, under the PARENT's sessionId, and
-    # never get a warning record of their own: read them or their declines are invisible.
-    subs = sorted(_under(os.path.splitext(path)[0], "subagents", "*.jsonl"))
-    files = [path] + subs
     st = _guard_load(sid)
-    agg, offsets, keys_ok, untouched = _guard_resume(st, files)
-    reading = [f for f in files if f not in untouched]
-    stamps = {}
-    for f in reading:                    # identity before reading: a swap mid-read shows next time
-        try:
-            s = os.stat(f)
-            stamps[f] = (s.st_ino, s.st_dev, s.st_mtime_ns)
-        except OSError:
-            pass
-    began = dict(offsets)
-    events, turnmap, _ = load_events(sessions={sid}, files=reading, offsets=offsets,
-                                     antecedents=False, budget=GUARD_READ_BUDGET)
-    # Stopped by the budget before the end: a recount part-way through.
-    partial = sum(offsets.get(f, 0) - began.get(f, 0) for f in reading) >= GUARD_READ_BUDGET
-    _guard_merge(agg, events, turnmap)
-    files_state = {f: st["files"][f] for f in untouched}
-    for f, off in offsets.items():
-        if f in untouched:
-            continue
-        try:
-            ino, dev, mtime = stamps[f]
-            files_state[f] = [off, ino, dev, _tail_sum(f, off), mtime]
-        except (KeyError, OSError):
-            continue
+    agg, files_state, keys_ok, partial = _guard_read(sid, path, st)
     ref = agg["ref"]
     n_ref, n_ev = len(ref), len(agg["evs"])
     n_sub = sum(1 for r in ref.values() if r[4])
@@ -3018,9 +3222,6 @@ def cmd_guard(args):
     # and only on a resume: SessionStart also fires after a compaction, which is not one.
     event = str(payload.get("hook_event_name") or "")
     resumed = event == "SessionStart" and str(payload.get("source") or "resume") == "resume"
-    # The Claude Code plugin (--surface mod) shows what this prints itself, StopFailure
-    # included, raises its own notification, and makes a clean copy when /excise asks.
-    mod = getattr(args, "surface", "hook") == "mod"
     # A refusal that ends the turn is an API error, and an API error fires StopFailure
     # instead of Stop -- whose output Claude Code ignores ("fire-and-forget"). So on that
     # path nothing is printed: the decline is counted, the copy written, a desktop
@@ -3073,7 +3274,7 @@ def cmd_guard(args):
         # The plugin, loaded mid-session (installed or reloaded): the count for its status
         # line and nothing else -- no warning, and nothing stored, so the next turn's check
         # still finds everything new as new.
-        print(json.dumps({"refusectomy": info}))
+        reply({"refusectomy": info})
         return 0
     if partial:
         # Part-way through a recount of a large session: what has been counted so far is not
@@ -3087,7 +3288,7 @@ def cmd_guard(args):
                 state["copy"] = made
         _guard_store(sid, state)
         if mod:
-            print(json.dumps({"refusectomy": info}))
+            reply({"refusectomy": info})
         return 0
     said_lately = resumed and not rose and not owed and warned is not None \
         and 0 <= time.time() - warned < RESUME_QUIET_S
@@ -3099,7 +3300,7 @@ def cmd_guard(args):
         if {k: v for k, v in state.items() if k != "ts"} != {k: v for k, v in st.items() if k != "ts"}:
             _guard_store(sid, state)
         if mod:
-            print(json.dumps({"refusectomy": info}))
+            reply({"refusectomy": info})
         return 0
     if resumed:
         state["resume_warned"] = time.time()
@@ -3200,8 +3401,19 @@ def cmd_guard(args):
         if event == "StopFailure" and rose and _notify_enabled():
             from refusectomy import desktop
             desktop.notify("refusectomy", ended_notice(), wait_s=2.0)
-    print(json.dumps(out))
+    reply(out)
     return 0
+
+
+def _notify_elsewhere(ws: list) -> None:
+    """A desktop notification for each window refusectomy is not running in that declined:
+    the person may be looking at that window, not this one."""
+    if not any(w.get("fresh") for w in ws) or not _notify_enabled():
+        return
+    from refusectomy import desktop
+    for w in ws:
+        if w.get("fresh"):
+            desktop.notify("refusectomy", elsewhere_message(w)[len("refusectomy: "):], wait_s=1.0)
 
 
 def _notify_enabled() -> bool:

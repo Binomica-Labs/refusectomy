@@ -162,4 +162,23 @@ def main(argv: list[str] | None = None) -> int:
     print("\nAny agent whose API base URL you can set is fully visible through the proxy:\n"
           "  refusectomy proxy        then ANTHROPIC_BASE_URL / OPENAI_BASE_URL / a Gemini base URL\n"
           "                           -> the address it prints, and `refusectomy watch` beside it.")
+    windows()
     return 0
+
+
+def windows() -> None:
+    """Claude Code windows open now, and those no refusectomy check is running in: a window
+    open before the plugin was installed or updated runs without it until /reload-plugins
+    there -- no warnings, no /excise."""
+    from refusectomy import claude_code as cc
+    wins = cc.open_sessions()
+    if not wins:
+        return
+    missing = cc.unwatched_windows()
+    print(f"\nClaude Code windows open now: {len(wins)}; refusectomy is checking "
+          f"{len(wins) - len(missing)} of them.")
+    if missing:
+        print("Not checked, as they started before the plugin was installed or updated "
+              "(type /reload-plugins in each):")
+    for w, _path in missing:
+        print(f"  {cc._short_home(w['cwd']) or '?'}  (session {w['session'][:8]})")

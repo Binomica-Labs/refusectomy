@@ -5,4 +5,4 @@ API base URL you can point at localhost is monitored live through `refusectomy p
 `refusectomy watch` tails the session logs of the agents it knows. Refused text is identified
 by digest, never reproduced.
 """
-__version__ = "0.3.0"
+__version__ = "0.3.1"

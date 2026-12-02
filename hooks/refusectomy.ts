@@ -23,9 +23,14 @@ type Ran = { exitCode: number; stdout: string }
 // was not the cause, so no further copy is offered: the engine says to start fresh.
 type Counts = { declines?: number; subagentDeclines?: number; copyDeclined?: boolean }
 
+// A window open beside this one that refusectomy is not running in: it started before the
+// plugin was installed or updated. The engine finds it, and says what to tell.
+type Elsewhere = { text?: unknown }
+
 type GuardSaid = {
   systemMessage?: unknown
   refusectomy?: Counts
+  elsewhere?: unknown
 }
 
 type Excised = {
@@ -141,6 +146,17 @@ function parsed(ran: Ran | undefined): GuardSaid | undefined {
   }
 }
 
+// Lines for the person, in this window, about other open windows refusectomy does not run in:
+// the first time each is seen, and each decline there. Like every line here, the model
+// never reads them.
+function tellElsewhere($: EngineInterface, said: GuardSaid): void {
+  const ws: unknown[] = Array.isArray(said.elsewhere) ? said.elsewhere : []
+  for (const w of ws) {
+    const text = typeof w === 'object' && w !== null ? (w as Elsewhere).text : undefined
+    if (typeof text === 'string' && text !== '') $.ui.log(oneLine(text))
+  }
+}
+
 function showCounts($: EngineInterface, counts: Counts, offer: boolean): void {
   const declines = counts.declines ?? 0
   const subagent = counts.subagentDeclines ?? 0
@@ -181,6 +197,7 @@ async function guard($: EngineInterface, e: HookPayload): Promise<void> {
   if (typeof said.systemMessage === 'string' && said.systemMessage !== '') {
     $.ui.log(oneLine(said.systemMessage))
   }
+  tellElsewhere($, said)
 }
 
 // The count alone, for the status line: what is new stays new, for the next turn's check
@@ -195,7 +212,9 @@ async function look($: EngineInterface): Promise<void> {
       GUARD_TIMEOUT_MS,
     ),
   )
-  if (said?.refusectomy !== undefined) showCounts($, said.refusectomy, await canExcise($))
+  if (said === undefined) return
+  if (said.refusectomy !== undefined) showCounts($, said.refusectomy, await canExcise($))
+  tellElsewhere($, said)
 }
 
 // Where /excise left the window: its session, which /excise it was, and the checks by then.
