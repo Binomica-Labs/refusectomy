@@ -12,3 +12,8 @@ build/
 # that must never reach a commit -- the tool identifies refused text by digest, never
 # reproduces it, because the text trips the classifier in whatever context it lands in.
 reports/
+
+# Written by Claude Code whenever it loads the plugin from this folder: type declarations
+# for an editor, including ones for whichever MCP tools that session had connected.
+.claude-plugin/types/
+/tsconfig.json

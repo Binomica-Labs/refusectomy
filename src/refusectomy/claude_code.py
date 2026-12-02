@@ -2271,6 +2271,9 @@ GUARD_KEEP = 500            # per-session state files kept; the least recently u
 # `refusectomy excise` instead. A session of many small records copies at ~40 MB/s (4.8 s
 # for 200 MiB, measured), so this keeps the worst case near 4 s inside a 10 s timeout.
 EXCISE_IN_HOOK_MAX = 150 << 20
+# A resume runs every installed copy of the guard (an older settings hook beside the plugin):
+# the resume warning is said once in this long, not once per copy.
+RESUME_QUIET_S = 120
 # A saved row's field types. State a hook reads on every turn end must never be able to
 # crash it, so anything that does not match is distrusted and recounted from the start.
 _ROW_KINDS = {"ref": (str, str, int, (str, type(None)), bool),     # ts, model, context, category, subagent
@@ -2415,7 +2418,8 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
                   prof: dict | None, resumed: bool = False,
                   fallback: tuple[str, str] | None = None, subagent_refusals: int = 0,
                   clean_copy: str | None = None, new_subagent: int = 0,
-                  subagent_models: tuple = (), excise_note: str | None = None) -> str:
+                  subagent_models: tuple = (), excise_note: str | None = None,
+                  excise_command: str | None = None) -> str:
     """The warning text. Every statistic is read from profile.json or omitted.
 
     Same rule as the playbooks: this must degrade to naming the condition rather than
@@ -2487,8 +2491,13 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
         L.append(f"  (or: claude --resume {clean_copy}) -- your messages and work are all in it.")
     elif excise_note:
         L.append(f"  Clean copy: {excise_note}")
+    elif excise_command and not sub_only:
+        L.append(f"  Or carry on without the decline's debris: {excise_command} switches to a clean")
+        L.append("  copy of this session, with your messages and work all in it.")
     if ctx:
         L.append(f"  This session: {model or '?'} at {fmt_tok(ctx)} context.")
+    if excise_command:
+        return "\n".join(L)   # the plugin: its user may have no `refusectomy` command
     if not p:
         L.append("  (no profile.json yet — run `refusectomy profile` for the"
                  " figures)")
@@ -2906,11 +2915,14 @@ def cmd_guard(args):
     # and only on a resume: SessionStart also fires after a compaction, which is not one.
     event = str(payload.get("hook_event_name") or "")
     resumed = event == "SessionStart" and str(payload.get("source") or "resume") == "resume"
+    # The Claude Code plugin (--surface mod) shows what this prints itself, StopFailure
+    # included, raises its own notification, and makes a clean copy when /excise asks.
+    mod = getattr(args, "surface", "hook") == "mod"
     # A refusal that ends the turn is an API error, and an API error fires StopFailure
     # instead of Stop -- whose output Claude Code ignores ("fire-and-forget"). So on that
     # path nothing is printed: the decline is counted, the copy written, a desktop
     # notification sent, and the in-app warning owed to the next Stop or SessionStart.
-    failure = event == "StopFailure"
+    failure = event == "StopFailure" and not mod
     seen_ref, seen_ev = st.get("n", 0), st.get("ev", st.get("n", 0))
     seen_sub = st.get("sub", 0) if isinstance(st.get("sub", 0), int) else 0
     # Owed: True, a warning not yet shown; "excising", a copy that never finished (it
@@ -2919,6 +2931,10 @@ def cmd_guard(args):
     stamp = dt.datetime.now(dt.timezone.utc).isoformat()
     state = {"v": GUARD_VERSION, "n": n_ref, "ev": n_ev, "sub": n_sub, "ts": stamp,
              "files": files_state, **agg}
+    warned = st.get("resume_warned")
+    warned = warned if isinstance(warned, (int, float)) and not isinstance(warned, bool) else None
+    if warned is not None:
+        state["resume_warned"] = warned
     # What is new is what was not reported before. A v2 state keeps the reported keys, so
     # compare those: a recount that loses old keys (a rewritten subagent log, say) could
     # otherwise hide a new decline behind an unchanged total. Legacy state has only counts.
@@ -2932,12 +2948,20 @@ def cmd_guard(args):
         rose = n_ref > seen_ref or n_ev > seen_ev
         new_sub = max(0, n_sub - seen_sub)
         main_rose = n_ev > seen_ev or (n_ref - n_sub) > (seen_ref - seen_sub)
-    if not (n_ref or n_ev) or not (rose or (resumed or owed) and not failure):
+    # What the plugin keeps on its status line, after every run, warning or not.
+    info = {"session": sid, "declines": n_ev or max(0, n_ref - n_sub), "subagentDeclines": n_sub}
+    said_lately = resumed and not rose and not owed and warned is not None \
+        and 0 <= time.time() - warned < RESUME_QUIET_S
+    if not (n_ref or n_ev) or not (rose or (resumed or owed) and not failure) or said_lately:
         if owed:
             state["owed"] = owed         # nothing new: what is owed stays owed
         if {k: v for k, v in state.items() if k != "ts"} != {k: v for k, v in st.items() if k != "ts"}:
             _guard_store(sid, state)
+        if mod:
+            print(json.dumps({"refusectomy": info}))
         return 0
+    if resumed:
+        state["resume_warned"] = time.time()
 
     last = max(ref.values(), key=lambda r: _ts(r[0])) if ref else agg["last"]
     now = agg["main"][1] if agg["main"] else ""
@@ -2945,8 +2969,22 @@ def cmd_guard(args):
     latched = (fbe[0][3], now) if fbe else None
     cats = [r[3] for r in ref.values()] + [r[1] for r in agg["evs"].values()]
     from refusectomy import excise
-    want_copy = excise.enabled(getattr(args, "excise", False))
+    want_copy = not mod and excise.enabled(getattr(args, "excise", False))
     too_big = want_copy and os.path.getsize(path) > EXCISE_IN_HOOK_MAX
+
+    def ended_notice() -> str:
+        """The desktop notification's text for a turn a refusal ended."""
+        cat = "/".join(sorted({c for c in cats if c}))
+        home = os.path.expanduser("~")
+        where = cwd if cwd != home and cwd.startswith(home + os.sep) else project_of(path)
+        where = where.replace(home, "~", 1) if where.startswith(home) else where
+        n_shown = n_ev or (n_ref - n_sub) or n_ref
+        what = ("Subagent declines" if new_sub and not main_rose
+                else f"A decline ({_ordinal(n_shown)} in this session)")
+        lines = [f"{what} ended the turn in {where}" + (f" ({cat})" if cat else "") + "."]
+        if latched and all(latched) and latched[0] != latched[1]:
+            lines.append(f"Claude Code moved the session to {latched[1]} until /clear or /model.")
+        return "\n".join(lines)
 
     def make_copy():
         # Saved first: if the copy outlives the hook's timeout, the next turn still owes
@@ -2967,17 +3005,7 @@ def cmd_guard(args):
         notify_on = _notify_enabled()
         from refusectomy.proxy import notify
         if notify_on:
-            cat = "/".join(sorted({c for c in cats if c}))
-            home = os.path.expanduser("~")
-            where = cwd if cwd != home and cwd.startswith(home + os.sep) else project_of(path)
-            where = where.replace(home, "~", 1) if where.startswith(home) else where
-            n_shown = n_ev or (n_ref - n_sub) or n_ref
-            what = ("Subagent declines" if new_sub and not main_rose
-                    else f"A decline ({_ordinal(n_shown)} in this session)")
-            lines = [f"{what} ended the turn in {where}" + (f" ({cat})" if cat else "") + "."]
-            if latched and all(latched) and latched[0] != latched[1]:
-                lines.append(f"Claude Code moved the session to {latched[1]} until /clear or /model.")
-            notify("refusectomy", "\n".join(lines), wait_s=2.0)
+            notify("refusectomy", ended_notice(), wait_s=2.0)
         if want_copy and keep is True and not too_big:
             copy = make_copy()
             _guard_store(sid, dict(state, owed=True))
@@ -2998,11 +3026,20 @@ def cmd_guard(args):
                         resumed=resumed, fallback=latched, subagent_refusals=n_sub,
                         clean_copy=copy, new_subagent=0 if main_rose else new_sub,
                         subagent_models=tuple(r[1] for r in ref.values() if r[4]),
-                        excise_note=note)
+                        excise_note=note, excise_command="/excise" if mod else None)
     _guard_store(sid, state)
 
-    # systemMessage only: shown to the user, never added to the model's context.
-    print(json.dumps({"systemMessage": msg, "suppressOutput": True}))
+    # systemMessage only: shown to the user, never added to the model's context. The
+    # plugin shows the same text as a notice, which the model never reads either.
+    out = {"systemMessage": msg, "suppressOutput": True}
+    if mod:
+        out["refusectomy"] = info
+        # The notification is for a decline this run counted: one a settings hook counted
+        # first has had its own, and is only owed the in-app warning.
+        if event == "StopFailure" and rose and _notify_enabled():
+            from refusectomy.proxy import notify
+            notify("refusectomy", ended_notice(), wait_s=2.0)
+    print(json.dumps(out))
     return 0
 
 
@@ -3081,6 +3118,9 @@ def main(argv=None):
     s.add_argument("--session")
     s.add_argument("--no-stdin", action="store_true",
                    help="do not read a hook payload from stdin")
+    s.add_argument("--surface", choices=("hook", "mod"), default="hook",
+                   help="mod: called by the Claude Code plugin, which shows the warning "
+                        "itself (StopFailure included) and makes clean copies on /excise")
     s.set_defaults(fn=cmd_guard)
 
     s = sub.add_parser("bisect", help="active replay to isolate the trigger (needs credentials)")

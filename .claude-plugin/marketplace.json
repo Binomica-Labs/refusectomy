@@ -1,0 +1,14 @@
+{
+  "name": "refusectomy",
+  "owner": {
+    "name": "Binomica Labs"
+  },
+  "description": "Refusectomy: find, explain and live-monitor model refusals in CLI coding agents.",
+  "plugins": [
+    {
+      "name": "refusectomy",
+      "source": "./",
+      "description": "Warns you when a Claude Code session declines, and /excise moves you to a clean copy of it."
+    }
+  ]
+}

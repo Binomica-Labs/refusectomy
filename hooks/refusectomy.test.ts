@@ -1,0 +1,226 @@
+import { expect, mock, test } from 'claude-code/testing'
+import type { On } from 'claude-code'
+
+// The engine is stubbed: each test says what `launch.py <args>` prints. The plugin's own
+// logic is what is under test -- what it passes the engine, and what it shows whom.
+
+type Out = { exitCode: number; stdout: string }
+type Engine = (args: readonly string[], stdin: string | undefined) => Out
+
+const WARNING = 'refusectomy: 2nd decline in this session (bio).\n  Or carry on ...'
+
+function world(on: On, engine: Engine, opts: { python?: boolean; loads?: (id: string) => object } = {}) {
+  const seen = {
+    runs: [] as { args: readonly string[]; stdin: string | undefined }[],
+    status: [] as (string | undefined)[],
+    toasts: [] as string[],
+    logs: [] as string[],
+    loads: [] as string[],
+  }
+  on('ui.log', (_, e) => {
+    seen.logs.push(e.text)
+    return { value: undefined }
+  })
+  on('process.run', (_, e) => {
+    if (e.argv.includes('-c')) {
+      // the interpreter probe
+      return { value: ran({ exitCode: opts.python === false ? 1 : 0, stdout: '' }) }
+    }
+    const at = e.argv.findIndex(a => a.endsWith('/hooks/launch.py'))
+    const args = e.argv.slice(at + 1)
+    seen.runs.push({ args, stdin: e.init?.stdin })
+    return { value: ran(engine(args, e.init?.stdin)) }
+  })
+  on('process.hookEnv', () => ({ value: {} }))
+  on('ui.status', (_, e) => {
+    seen.status.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.toast', (_, e) => {
+    seen.toasts.push(e.text)
+    return { value: undefined }
+  })
+  on('session.id', () => ({ value: 'source-sid' }))
+  on('command.register', (_, e) => ({ value: { command: e.name } }))
+  // Only the engine can bind a session (a test's hook may answer { skip } alone), so here
+  // every move is held; the move itself is exercised end to end, in a real terminal.
+  on('session.load', (_, e) => {
+    seen.loads.push(e.id ?? '')
+    if (opts.loads) opts.loads(e.id ?? '')
+    return { skip: 'held by the test' }
+  })
+  // Nothing sits beneath the plugin in a test: these stand for the settings hooks and the
+  // engine's own session start, answering as an empty chain does.
+  on('classic.Stop', () => ({}))
+  on('classic.StopFailure', () => ({}))
+  on('classic.SessionStart', () => ({}))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  return seen
+}
+
+const said = (o: object): Out => ({ exitCode: 0, stdout: JSON.stringify(o) })
+const ran = (out: Out) => ({ ...out, stderr: '', isStdoutTruncated: false, isStderrTruncated: false })
+// What the person typing /excise at the prompt sends.
+const typed = {
+  command: 'excise',
+  args: '',
+  origin: { kind: 'composer' as const },
+  presentation: { isFullscreen: false, columns: 120 },
+}
+const silent: Out = { exitCode: 0, stdout: '' }
+
+test('a decline at the end of a turn is shown to the person and stored nowhere', async ($, on) => {
+  const seen = world(on, () =>
+    said({ systemMessage: WARNING, refusectomy: { declines: 2, subagentDeclines: 0 } }),
+  )
+  const rows = mock.session(on)
+  await $.classic.Stop({ stop_hook_active: false, last_assistant_message: 'the declined text' })
+
+  expect(seen.runs).toHaveLength(1)
+  expect(seen.runs[0]?.args).toEqual(['hook', 'claude-code', '--surface', 'mod'])
+  const payload = JSON.parse(seen.runs[0]?.stdin ?? '{}')
+  expect(payload.hook_event_name).toBe('Stop')
+  // Only what the engine reads goes to it: never the last message, which may be the declined one.
+  expect(payload.last_assistant_message).toBeUndefined()
+  expect(Object.keys(payload).sort()).toEqual(['cwd', 'hook_event_name', 'session_id', 'transcript_path'])
+
+  // A transcript line for the person: nothing is stored, nothing reaches the model.
+  expect(seen.logs).toEqual(['2nd decline in this session (bio). Or carry on ...'])
+  expect(rows.appended()).toHaveLength(0)
+  expect(seen.status.at(-1)).toBe('2 declines in this session · /excise for a clean copy')
+})
+
+test('a turn a refusal ended (StopFailure) is shown the same way, at once', async ($, on) => {
+  const seen = world(on, () => said({ systemMessage: WARNING, refusectomy: { declines: 1 } }))
+  const rows = mock.session(on)
+  await $.classic.StopFailure({ error: 'invalid_request' })
+
+  expect(JSON.parse(seen.runs[0]?.stdin ?? '{}').hook_event_name).toBe('StopFailure')
+  expect(seen.logs).toEqual(['2nd decline in this session (bio). Or carry on ...'])
+  expect(rows.appended()).toHaveLength(0)
+  expect(seen.status.at(-1)).toBe('1 decline in this session · /excise for a clean copy')
+})
+
+test('nothing new: nothing said, and the status line keeps the count', async ($, on) => {
+  let declines = 2
+  const seen = world(on, () => said({ refusectomy: { declines, subagentDeclines: 0 } }))
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.logs).toHaveLength(0)
+  expect(seen.status).toEqual(['2 declines in this session · /excise for a clean copy'])
+
+  declines = 0
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.status.at(-1)).toBeUndefined()
+})
+
+test('an engine with nothing to say leaves the status line alone', async ($, on) => {
+  const seen = world(on, () => silent)
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.runs).toHaveLength(1)
+  expect(seen.logs).toHaveLength(0)
+  expect(seen.status).toHaveLength(0)
+})
+
+test('subagent-only declines name no /excise', async ($, on) => {
+  const seen = world(on, () =>
+    said({ systemMessage: 'refusectomy: 1 subagent request declined', refusectomy: { declines: 0, subagentDeclines: 1 } }),
+  )
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.status.at(-1)).toBe('1 subagent decline in this session')
+})
+
+test('an engine that fails or prints nonsense shows nothing and passes the event through', async ($, on) => {
+  const outs: Out[] = [{ exitCode: 1, stdout: '' }, { exitCode: 0, stdout: 'not json' }, said({ systemMessage: 42 })]
+  let out: Out = { exitCode: 1, stdout: '' }
+  const seen = world(on, () => out)
+  const rows = mock.session(on)
+  for (out of outs) {
+    expect(await $.classic.Stop({ stop_hook_active: false })).toEqual({})
+  }
+  expect(seen.runs).toHaveLength(3)
+  expect(rows.appended()).toHaveLength(0)
+  expect(seen.logs).toHaveLength(0)
+  expect(seen.status).toHaveLength(0)
+})
+
+test('a new or resumed session clears the status line; a compaction keeps it', async ($, on) => {
+  const seen = world(on, () => silent)
+  await $.classic.SessionStart({ source: 'resume' })
+  expect(seen.status).toEqual([undefined])
+  const payload = JSON.parse(seen.runs[0]?.stdin ?? '{}')
+  expect(payload.source).toBe('resume')
+
+  await $.classic.SessionStart({ source: 'compact' })
+  expect(seen.status).toEqual([undefined])
+})
+
+test('no Python: said once, and the guard stays out of the way', async ($, on) => {
+  const seen = world(on, () => said({ systemMessage: WARNING }), { python: false })
+  const rows = mock.session(on)
+  await $.classic.Stop({ stop_hook_active: false })
+  await $.classic.Stop({ stop_hook_active: false })
+
+  expect(seen.runs).toHaveLength(0)
+  expect(rows.appended()).toHaveLength(0)
+  expect(seen.logs).toHaveLength(0)
+  expect(seen.toasts).toEqual(['needs Python 3.10 or newer on your PATH.'])
+})
+
+test('/excise writes the copy, then asks to move the window to it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, args =>
+    args[0] === 'excise'
+      ? said({ written: true, fork_session: 'copy-sid', source_session: 'source-sid', summary: 'clean copy copy-sid -- removed 2 ...' })
+      : silent,
+  )
+  const rows = mock.session(on)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+
+  const ran = await $.command.run(typed)
+  expect(seen.runs.at(-1)?.args).toEqual(['excise', '--session', 'source-sid', '--json'])
+  expect(ran.text).toContain('moving this window to a clean copy')
+  // The command's own output is for the person alone.
+  expect(ran.isTextDisplayOnly).toBe(true)
+  // Not moved inside the command: its output belongs to the session it ran in.
+  expect(seen.loads).toHaveLength(0)
+
+  await clock.advance(0)
+  expect(seen.loads).toEqual(['copy-sid'])
+  // Held: nothing is said in the session, and the copy is named for /resume.
+  expect(rows.appended()).toHaveLength(0)
+  expect(seen.logs).toHaveLength(0)
+  expect(seen.toasts.at(-1)).toBe('the move was stopped (held by the test). The clean copy is copy-sid.')
+})
+
+test('/excise with nothing to remove, busy, a failed copy, or no transcript says so and stays', async ($, on) => {
+  const clock = mock.clock(on)
+  const cases: [object, string][] = [
+    [{ written: false, problems: [] }, 'nothing to excise'],
+    [{ busy: true, problems: ['another copy of this session is being written'] }, 'being written now'],
+    [{ written: false, problems: ['not enough free disk space for a copy'] }, 'not enough free disk space'],
+    [{ error: 'no such session transcript' }, 'no such session transcript'],
+  ]
+  let out: object = {}
+  const seen = world(on, () => said(out))
+  for (const [answer, words] of cases) {
+    out = answer
+    const ran = await $.command.run(typed)
+    expect(ran.text).toContain(words)
+    expect(ran.isTextDisplayOnly).toBe(true)
+    await clock.advance(1000)
+  }
+  expect(seen.loads).toHaveLength(0)
+})
+
+test('/excise when the window will not move: the copy is named to /resume by hand', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(
+    on,
+    () => said({ written: true, fork_session: 'copy-sid', source_session: 'source-sid' }),
+    { loads: () => { throw new Error('under a dialog') } },
+  )
+  await $.command.run(typed)
+  await clock.advance(60_000)
+  expect(seen.loads.length).toBeGreaterThan(1)
+  expect(seen.toasts.at(-1)).toContain('/resume copy-sid')
+})

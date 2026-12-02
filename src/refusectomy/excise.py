@@ -14,6 +14,10 @@ Removed -- the decline's own debris, and nothing else:
     of the subagent's own refused record, never by its wording. A foreground agent's
     decline comes back as the result of the main model's own tool call instead; removing
     that would orphan the call, so it stays, and the report counts it.
+  - this tool's own warnings about the decline: display records the model never reads
+    (the plugin's transcript line, an older settings hook's message and its run record),
+    each beginning "refusectomy: ". Left in, the clean copy would open on a warning that
+    it still carries the decline.
 Kept, byte for byte: every other line -- your messages (including any that quote the
 notice), every response that was not declined, every other tool call and result,
 attachments, and all the work material. In those lines only the session id is rewritten,
@@ -47,11 +51,13 @@ from refusectomy import claude_code as cc
 
 NOTICE_MAX = 4000      # a meta notice is a short harness message, not a document quoting one
 AGENT_NOTICE_MAX = 8000   # a declined agent's notice is short; a long one carries its results
+OWN_NOTICE_MAX = 8000     # this tool's warning is a dozen lines
+OWN = "refusectomy: "     # how every warning this tool shows begins
 STALE_LOCK_S = 300     # no copy takes this long; a lock this old was left by a dead process
 STALE_TMP_S = 600
 _TMP_NAME = re.compile(r"^[0-9a-f-]{36}\.jsonl\.\d+\.tmp$")
 COUNTS = ("declined_requests", "declined_records", "notice_responses", "refusal_records",
-          "meta_notices", "agent_notices", "agent_notices_kept", "tool_results",
+          "meta_notices", "agent_notices", "agent_notices_kept", "own_notices", "tool_results",
           "tool_calls_that_ran", "kept_records", "relinked")
 
 
@@ -107,6 +113,28 @@ def _is_agent_notice(r: dict, agent_rids) -> bool:
             and any(rid in text for rid in agent_rids))
 
 
+def _is_own_notice(r: dict) -> bool:
+    """One of this tool's own warnings: only ever a display record, which the model never
+    reads -- the plugin's transcript line (Claude Code keeps a plugin's line as an
+    informational system record, under the plugin's name) or what a settings hook's
+    warning left: its message and the record of its run. Nothing the person wrote or the
+    model said is one of these kinds, whatever its words."""
+    t = r.get("type")
+    if t == "system":
+        text = r.get("content") if r.get("subtype") == "informational" else None
+    elif t == "attachment" and isinstance(r.get("attachment"), dict):
+        a = r["attachment"]
+        text = (a.get("content") if a.get("type") == "hook_system_message" else
+                a.get("stdout") if a.get("type") == "hook_success" else None)
+        if a.get("type") == "hook_success" and isinstance(text, str):
+            # The guard prints {"systemMessage": "refusectomy: ...", ...}.
+            said = cc._loads(text.encode("utf-8", "replace")) if text.startswith("{") else None
+            text = said.get("systemMessage") if isinstance(said, dict) else None
+    else:
+        return False
+    return isinstance(text, str) and text.startswith(OWN) and len(text) < OWN_NOTICE_MAX
+
+
 def agent_declines(path: str) -> set:
     """Request ids this session's subagents had declined, read from their own transcripts."""
     out: set = set()
@@ -159,6 +187,9 @@ def plan(records: list[dict], agent_rids=frozenset()) -> tuple[set, dict, dict]:
         elif _is_agent_notice(r, agent_rids):
             drop.add(i)
             n["agent_notices"] += 1
+        elif _is_own_notice(r):
+            drop.add(i)
+            n["own_notices"] += 1
     for i, r in enumerate(records):
         if r.get("type") != "user" or i in drop:
             continue
@@ -226,7 +257,7 @@ def verify(source: list[dict], fork: list[dict], agent_rids=frozenset()) -> list
         if r.get("type") == "assistant" and _msg(r).get("stop_reason") == "refusal":
             problems.append(f"declined response {r.get('uuid')} still present")
         if (r.get("type") == "system" and str(r.get("subtype", "")).startswith("model_refusal")) \
-                or _is_notice(r) or _is_agent_notice(r, agent_rids):
+                or _is_notice(r) or _is_agent_notice(r, agent_rids) or _is_own_notice(r):
             problems.append(f"notice or refusal record {r.get('uuid')} still present")
     calls = {b.get("id") for r in fork if r.get("type") == "assistant"
              for b in _blocks(_msg(r).get("content")) if b.get("type") == "tool_use"}
@@ -415,6 +446,10 @@ def _stream(path: str, out, source_sid: str, new_sid: str, declined: set, agent_
             continue
         if _is_agent_notice(r, agent_rids):
             n["agent_notices"] += 1
+            remove(r)
+            continue
+        if _is_own_notice(r):
+            n["own_notices"] += 1
             remove(r)
             continue
         change: dict = {}
@@ -702,6 +737,8 @@ def describe(res: dict) -> str:
              f"{n['meta_notices']} meta notice(s)", f"{n['refusal_records']} refusal record(s)"]
     if n.get("agent_notices"):
         parts.append(f"{n['agent_notices']} declined subagent notice(s)")
+    if n.get("own_notices"):
+        parts.append(f"{n['own_notices']} of refusectomy's own warning(s)")
     if n["tool_results"]:
         parts.append(f"{n['tool_results']} tool result(s) of declined calls")
     s = (f"clean copy {res['fork_session']} -- removed " + ", ".join(parts)
@@ -728,10 +765,14 @@ def main(argv: list[str] | None = None) -> int:
     if path is None and not a.session:
         sid, path = cc.newest_session(a.cwd)
     if not path:
+        if a.json:
+            print(json.dumps({"error": "no such session transcript", "source_session": sid}))
         print("refusectomy excise: no such session transcript", file=sys.stderr)
         return 2
     res = make_clean_copy(path, sid, dry_run=a.dry_run)
     if a.json:
+        if res.get("written"):
+            res["summary"] = describe(res)
         print(json.dumps(res, indent=2))
     elif res.get("busy"):
         print("refusectomy excise: another copy of this session is being written; try again shortly",

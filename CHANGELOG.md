@@ -1,8 +1,26 @@
 # Changelog
 
-## 0.3.0 — 2026-12-01
+## 0.3.0 — 2026-12-02
 
-Lighter and harder to break, and a refusal that ends a turn is no longer missed.
+A Claude Code plugin that installs in one line and needs nothing copied; lighter and harder
+to break; and a refusal that ends a turn is no longer missed.
+
+### In Claude Code: one line to install, nothing to copy
+- `/plugin install refusectomy --marketplace Binomica-Labs/refusectomy` installs it. The
+  plugin runs the engine it carries, so it needs only Python 3.10 or newer on `PATH`: no
+  settings file to edit, nothing to install with pip.
+- A decline is shown in the transcript as the turn ends, a turn a refusal ended included,
+  which no settings hook can show, and the status line keeps the session's count. Neither
+  reaches the model.
+- `/excise` writes a clean copy of the session and moves the window to it. No session id has
+  to be copied into `/resume`.
+- Clean copies leave out refusectomy's own warnings, so a copy no longer opens on a warning
+  that it still carries the decline. They are display records the model never reads.
+- An older settings hook and the plugin can run side by side: they share their state, and
+  each warning is shown once.
+- Verified end to end in a real terminal: resume a declined session, `/excise`, and the window
+  is in the clean copy, with none of the command's own lines in it. Each behaviour has a test
+  that fails when it is put back wrong: 20 of 20.
 
 ### Found while using it
 - A refusal that ends a turn fires Claude Code's `StopFailure` hook event, not `Stop`, and

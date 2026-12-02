@@ -20,7 +20,7 @@ printing it.
 
 | agent | how Refusectomy reads it | what you get |
 |---|---|---|
-| **Claude Code** | its session logs, plus a hook | every refusal, subagents' included, with the classifier's category, the model, Claude Code's switch to a fallback model, and the refused message (as a digest); full forensics |
+| **Claude Code** | its session logs, plus a plugin (or a hook) | every refusal, subagents' included, with the classifier's category, the model, Claude Code's switch to a fallback model, and the refused message (as a digest); full forensics |
 | **Any agent whose API base URL you can set** (Anthropic, OpenAI or Gemini wire format) | `refusectomy proxy` | every response's stop reason as it streams, request ids, and the prompt's digest |
 | **GitHub Copilot CLI** | its session log | tool failures and session errors only: it does not log the model's stop reason |
 | **Antigravity CLI** | its session log | error steps; a safety block only when the agent logs it as an error |
@@ -31,12 +31,47 @@ printing it.
 
 Python 3.10 or newer, no dependencies.
 
+In Claude Code, type:
+
+```
+/plugin install refusectomy --marketplace Binomica-Labs/refusectomy
+```
+
+Answer `y` to add the marketplace, then pick a scope. The plugin carries its own copy of the
+engine, so that is the whole installation. From a shell, the same is
+`claude plugin install refusectomy --marketplace Binomica-Labs/refusectomy`.
+
+The command-line tool, for the forensics, the live monitor and the proxy:
+
 ```bash
 pipx install refusectomy          # or: uv tool install refusectomy
 pipx install .                    # from a checkout
 ```
 
 ## Claude Code
+
+### The plugin
+
+- **A decline is shown as the turn ends**, in the transcript, and the status line keeps the
+  count: `refusectomy: 1 decline in this session · /excise for a clean copy`. Nothing it shows
+  is sent to the model: feeding "you were just declined" back into the context that declined
+  is how one decline turns into a run of them.
+- **`/excise` moves you to a clean copy of the session**: the decline's debris removed, your
+  messages and work kept (see [Excise](#excise-a-clean-copy-of-a-declined-session)). There is
+  no session id to copy.
+- **A turn a refusal ended is shown too.** Claude Code treats such a refusal as an API error and
+  fires `StopFailure` instead of `Stop`, and it ignores anything a settings hook prints for that
+  event. The plugin shows it anyway, and sends a desktop notification (`{"notify": false}` in
+  `config.json` turns that off).
+- **Subagents' declines are named as theirs.** Claude Code gives subagents no warning record of
+  their own, so the plugin reads their transcripts too.
+- **Resuming a declined session says so**, once.
+
+Each check reads only what was appended since the last one, so it costs the same per turn in a
+100 MB session as in a new one. The plugin shares its state directory with the command-line
+tool, whose `profile` supplies the figures the warning quotes.
+
+### Forensics, from the command line
 
 ```bash
 refusectomy audit                 # check the parser's assumptions against your transcripts
@@ -46,8 +81,10 @@ refusectomy watch                 # live, in a second terminal
 refusectomy report --project DIR  # a support-ticket bundle: request ids and digests
 ```
 
-To be warned inside Claude Code when a session declines, add the hook to
-`~/.claude/settings.json`:
+### Without the plugin
+
+Where the plugin can't be installed (the one-line install needs Claude Code 2.1.275 or later),
+add the hook to `~/.claude/settings.json` instead:
 
 ```json
 { "hooks": {
@@ -59,32 +96,25 @@ To be warned inside Claude Code when a session declines, add the hook to
                        "command": "refusectomy hook claude-code 2>/dev/null || true" }] }] } }
 ```
 
-The warning is shown to you as a `systemMessage`. It is never added to the model's context:
-feeding "you were just declined" back into the context that declined is how one decline turns
-into a run of them.
-
-`StopFailure` matters most. When a refusal ends a turn, Claude Code treats it as an API error and
-fires `StopFailure` instead of `Stop`, and it ignores anything a hook prints for that event. So
-there Refusectomy sends a desktop notification instead (`{"notify": false}` in `config.json`
-turns that off), and the warning appears in Claude Code at the next turn end.
-
-Subagents never get a warning record from Claude Code. The hook reads their transcripts too and
-reports their declines as their own, not as retries of yours.
-
-Each run reads only what was appended since the last one, so the hook costs the same per turn in
-a 100 MB session as in a new one.
+The warning is shown to you as a `systemMessage`, never added to the model's context. On
+`StopFailure`, where Claude Code shows nothing a hook prints, the hook sends the desktop
+notification and the warning appears at the next turn end. If you later install the plugin
+beside the hook, the two share their state and each warning is shown once; the hook can then
+go.
 
 ## Excise: a clean copy of a declined session
+
+In Claude Code with the plugin, type `/excise`. From a shell:
 
 ```bash
 refusectomy excise --dry-run      # what would be removed from the current session
 refusectomy excise                # write the clean copy and print its /resume command
 ```
 
-To excise between turns, add `--excise` to the hook command (or put `{"excise": true}` in
-`config.json` in the state directory, or set `REFUSECTOMY_EXCISE=1`). When a session declines,
-the warning then names a clean copy to `/resume`. `refusectomy watch --excise` does the same from
-the monitor, waiting until the session's log has gone quiet.
+With the settings hook instead of the plugin, add `--excise` to the hook command (or put
+`{"excise": true}` in `config.json` in the state directory, or set `REFUSECTOMY_EXCISE=1`), and
+when a session declines the warning names a clean copy to `/resume`. `refusectomy watch
+--excise` does the same from the monitor, waiting until the session's log has gone quiet.
 
 **What it removes: the decline's own debris, nothing else.**
 
@@ -98,6 +128,9 @@ the monitor, waiting until the session's log has gone quiet.
   subagent's own refused record, never by its wording. A foreground subagent's decline is the
   result of the main model's own tool call, so it stays (removing it would orphan the call), and
   the report counts it.
+- Refusectomy's own warnings about the decline, so the copy doesn't open on one. These are
+  display records the model never reads, each beginning `refusectomy: `; nothing you wrote or
+  the model said is ever one of them.
 
 **What it keeps: everything else, byte for byte.** That covers your messages, including any that
 quote the notice, every response that wasn't declined, and all the work material. Each kept line
@@ -204,6 +237,7 @@ that keep them honest.
 ```bash
 python3 -m unittest discover -s tests -t .
 PYTHONPATH=src python3 -m refusectomy audit
+claude plugin validate . && claude plugin test .   # the plugin, in Claude Code's own test kit
 ```
 
 The code is in `src/refusectomy/`:
@@ -212,6 +246,10 @@ The code is in `src/refusectomy/`:
 - `providers.py`: each provider's refusal signals
 - `proxy.py`, `agents.py`, `watch.py`: the live monitoring
 - `cli.py`: the command
+
+The Claude Code plugin is `.claude-plugin/` and `hooks/`: `refusectomy.ts` shows what the
+engine says and moves the window on `/excise`, and `launch.py` runs the engine the plugin
+carries. `claude --plugin-dir .` loads it from a checkout.
 
 `analysis/` holds exploratory scripts that build on the package.
 
