@@ -1041,6 +1041,40 @@ class GuardReview(Compact):
         self.assertEqual(sum(1 for m in said if m), 1)       # told once, when it is reached
         self.assertEqual(self.state()["files"][path][0], os.path.getsize(path))
 
+    def test_a_decline_met_part_way_through_a_recount_is_told_once_at_its_end(self):
+        c = self.cwd
+        head = [user("s1", f"u{i}", "x" * 200, i, c) for i in range(20)]
+        tail = [user("s1", f"v{i}", "y" * 200, 40 + i, c) for i in range(20)]
+        path = self.put("s1", head + [user("s1", "uz", REFUSED, 30, c), asst("s1", "rz", 31, c, stop="refusal"),
+                                      refusal("s1", "rz", 32, "uz", c)] + tail)
+        saved, rd.GUARD_READ_BUDGET = rd.GUARD_READ_BUDGET, 3000
+        try:
+            said = [self.hook(path) for _ in range(8)]
+        finally:
+            rd.GUARD_READ_BUDGET = saved
+        self.assertEqual(sum(1 for m in said if m), 1, said)
+        self.assertIsNone(said[0])
+
+    def test_an_upgrade_recounted_over_several_turns_warns_of_nothing_old(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", f"u{i}", "x" * 200, i, c) for i in range(20)]
+                        + [user("s1", "uz", REFUSED, 30, c), asst("s1", "rz", 31, c, stop="refusal"),
+                           refusal("s1", "rz", 32, "uz", c)]
+                        + [user("s1", f"v{i}", "y" * 200, 40 + i, c) for i in range(20)])
+        os.makedirs(os.path.dirname(rd._guard_path("s1")), exist_ok=True)
+        rd._guard_store("s1", {"v": 2, "n": 1, "ev": 1, "sub": 0})   # what 0.3.0 before this saved
+        saved, rd.GUARD_READ_BUDGET = rd.GUARD_READ_BUDGET, 3000
+        try:
+            said = [self.hook(path) for _ in range(8)]
+        finally:
+            rd.GUARD_READ_BUDGET = saved
+        self.assertEqual(said, [None] * 8)
+        self.assertNotIn("partial", self.state())
+        c2 = [user("s1", "uq", "next", 90, c), asst("s1", "rq", 91, c, stop="refusal"),
+              refusal("s1", "rq", 92, "uq", c)]
+        self.put("s1", c2, mode="a")
+        self.assertIn("2nd decline", self.hook(path))        # and a new one is still news
+
     def test_states_go_when_unused_for_long_not_when_others_arrive(self):
         path = self.declined()
         self.assertIsNotNone(self.hook(path))

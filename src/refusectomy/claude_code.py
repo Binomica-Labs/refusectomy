@@ -2991,8 +2991,11 @@ def cmd_guard(args):
             stamps[f] = (s.st_ino, s.st_dev, s.st_mtime_ns)
         except OSError:
             pass
+    began = dict(offsets)
     events, turnmap, _ = load_events(sessions={sid}, files=reading, offsets=offsets,
                                      antecedents=False, budget=GUARD_READ_BUDGET)
+    # Stopped by the budget before the end: a recount part-way through.
+    partial = sum(offsets.get(f, 0) - began.get(f, 0) for f in reading) >= GUARD_READ_BUDGET
     _guard_merge(agg, events, turnmap)
     files_state = {f: st["files"][f] for f in untouched}
     for f, off in offsets.items():
@@ -3043,7 +3046,7 @@ def cmd_guard(args):
     # A decline is one, whichever of its two records was read first: the refused turn
     # (keyed by request id) and its warning record (keyed by its own uuid, naming the
     # request) can land in different runs, and the second is not news.
-    if keys_ok:
+    if keys_ok and not st.get("partial"):
         told = set(st["ref"]) | {r[4] for r in st["evs"].values() if r[4]}
         new_ref = [k for k in ref if k not in told]
         new_evs = [k for k, r in agg["evs"].items() if k not in st["evs"] and r[4] not in told]
@@ -3071,6 +3074,20 @@ def cmd_guard(args):
         # line and nothing else -- no warning, and nothing stored, so the next turn's check
         # still finds everything new as new.
         print(json.dumps({"refusectomy": info}))
+        return 0
+    if partial:
+        # Part-way through a recount of a large session: what has been counted so far is not
+        # what was last reported, so nothing is said yet, and the counts last reported in full
+        # are carried on as they were. Once the read is through, they are compared with the
+        # whole -- a decline found on the way is told then, and an old one is not news.
+        state.update(partial=True, n=seen_ref, ev=seen_ev, sub=seen_sub)
+        if owed:
+            state["owed"] = owed
+            if made:
+                state["copy"] = made
+        _guard_store(sid, state)
+        if mod:
+            print(json.dumps({"refusectomy": info}))
         return 0
     said_lately = resumed and not rose and not owed and warned is not None \
         and 0 <= time.time() - warned < RESUME_QUIET_S
