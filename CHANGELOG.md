@@ -140,7 +140,8 @@ session on record: the same decisions on all 135.
   - A decline is told once, even when its refused turn and its warning record are written
     on either side of a turn's end.
   - A first look at a huge session goes on over the next turns, from the offsets it saved,
-    instead of being cut off by the timeout every turn and saving none.
+    instead of being cut off by the timeout every turn and saving none. It says nothing until
+    it is through, so no old decline is told as new.
   - Subagent logs nobody wrote to since cost a stat each per turn, not a read.
   - Its per-session state is kept while in use and dropped after 30 days unused. By count,
     500 scripted sessions evicted a long-lived one, which then warned of old declines again.
