@@ -13,6 +13,7 @@ import re
 import shutil
 import socket
 import stat
+import subprocess
 import sys
 import tempfile
 import threading
@@ -221,6 +222,51 @@ class Hook(Compact):
         finally:
             proxy.notify = real
 
+    def test_a_turn_ending_decline_notifies_before_any_copy_is_attempted(self):
+        path = self.declined()
+        order, real_n, real_c = [], proxy.notify, excise.make_clean_copy
+
+        def copy(*a, **kw):
+            order.append("copy")
+            return real_c(*a, **kw)
+        proxy.notify = lambda title, line, wait_s=0: order.append("notify: " + line)
+        excise.make_clean_copy = copy
+        try:
+            self.assertIsNone(self.hook(path, "s1", "--excise", hook_event_name="StopFailure"))
+        finally:
+            proxy.notify, excise.make_clean_copy = real_n, real_c
+        self.assertEqual([o.split(":")[0] for o in order], ["notify", "copy", "notify"])
+        self.assertIn("/resume", order[2])
+        self.assertIs(self.state().get("owed"), True)
+
+    def test_a_copy_killed_once_is_not_retried_after_a_turn_ending_decline(self):
+        path = self.declined()
+        self.assertIsNotNone(self.hook(path))
+        st = self.state()
+        with open(rd._guard_path("s1"), "w") as fh:
+            json.dump(dict(st, owed="excising"), fh)              # a copy outlived the hook
+        self.put("s1", [asst("s1", "r9", 9, self.cwd, stop="refusal")], mode="a")
+        calls, real_n, real_c = [], proxy.notify, excise.make_clean_copy
+        proxy.notify = lambda title, line, wait_s=0: None
+        excise.make_clean_copy = lambda *a, **kw: calls.append(1) or {}
+        try:
+            self.hook(path, "s1", "--excise", hook_event_name="StopFailure")
+            self.assertEqual(self.state().get("owed"), "excising")
+            msg = self.hook(path, "s1", "--excise")
+        finally:
+            proxy.notify, excise.make_clean_copy = real_n, real_c
+        self.assertEqual(calls, [])
+        self.assertIn("outlasted the hook", msg)
+
+    def test_a_recount_that_loses_old_keys_still_reports_a_new_decline(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)])
+        self.subagent("s1", "a1", [asst("s1", "k1", 2, c, stop="refusal"), asst("s1", "k2", 3, c, stop="refusal")])
+        self.assertIsNotNone(self.hook(path))
+        # The subagent log is rewritten: k1 is gone, k7 is new -- the same total of two.
+        self.subagent("s1", "a1", [asst("s1", "k2", 3, c, stop="refusal"), asst("s1", "k7", 4, c, stop="refusal")])
+        self.assertIn("1 subagent request declined", self.hook(path) or "")
+
     def test_notifications_can_be_turned_off(self):
         path = self.declined()
         os.makedirs(rd.REPORT_DIR, exist_ok=True)
@@ -325,19 +371,48 @@ class Copy(Compact):
         self.assertEqual(next(r for r in fork if r.get("uuid") == "u9")["parentUuid"], "a4")
         self.assertEqual(n["meta_notices"], 2)
 
-    def test_one_writer_per_session(self):
-        lock = os.path.join(rd.REPORT_DIR, "locks", "excise-s1.lock")
-        os.makedirs(os.path.dirname(lock), exist_ok=True)
-        with open(lock, "w") as fh:
-            fh.write(str(os.getpid()))                     # held by a live process: this one
-        res = excise.make_clean_copy(self.path, "s1", wait_s=0)
-        self.assertTrue(res.get("busy"))
+    def test_one_writer_per_session_and_a_dead_holder_frees_it(self):
+        with excise._lock("excise-s1", 0) as held:
+            self.assertTrue(held)
+            res = excise.make_clean_copy(self.path, "s1", wait_s=0)
+            self.assertTrue(res.get("busy"))
+            self.assertFalse(res["written"])
+        if excise.fcntl is not None:                       # a holder killed mid-copy
+            lock = os.path.join(rd.REPORT_DIR, "locks", "excise-s1.lock")
+            subprocess.run([sys.executable, "-c", "import os, fcntl, sys\n"
+                            "fd = os.open(sys.argv[1], os.O_CREAT | os.O_RDWR)\n"
+                            "fcntl.flock(fd, fcntl.LOCK_EX)\nos._exit(9)", lock], check=False)
+        self.assertTrue(excise.make_clean_copy(self.path, "s1", wait_s=0)["written"])
+
+    def test_a_decline_only_a_background_agent_had_still_gets_a_copy(self):
+        c = self.cwd
+        path = self.put("s3", [R("u1", None, "user", sessionId="s3", message={"role": "user", "content": "go"}),
+                               R("t1", "u1", "attachment", sessionId="s3", attachment={
+                                   "type": "queued_command", "commandMode": "task-notification",
+                                   "prompt": "agent failed: Request ID: req_BG1"}),
+                               R("u2", "t1", "user", sessionId="s3", message={"role": "user", "content": "next"})])
+        self.subagent("s3", "bg", [asst("s3", "req_BG1", 1, c, stop="refusal")])
+        res = excise.make_clean_copy(path, "s3")
+        self.assertTrue(res["written"], res)
+        got = excise._read(res["path"])
+        self.assertEqual([(r.get("uuid"), r.get("parentUuid")) for r in got[1:]], [("u1", None), ("u2", "u1")])
+
+    def test_the_watch_keeps_the_copy_the_hook_just_named(self):
+        named = excise.make_clean_copy(self.path, "s1")            # the hook's, in its warning
+        with open(self.path, "a") as fh:                            # the session gains a record
+            fh.write(compact(R("a5", "a4", "assistant", requestId="q5", message={"stop_reason": "end_turn"})) + "\n")
+        watched = excise.make_clean_copy(self.path, "s1", wait_s=0, reuse="decline")
+        self.assertEqual((watched["fork_session"], watched.get("reused")), (named["fork_session"], True))
+        self.assertTrue(os.path.exists(named["path"]))
+
+    def test_a_link_ahead_to_removed_debris_stops_the_copy_rather_than_dangle(self):
+        recs = [R("u1", None, "user", message={"role": "user", "content": "go"}),
+                R("k1", "x9", "user", message={"role": "user", "content": "points ahead"}),
+                R("x9", "u1", "system", subtype="model_refusal_no_fallback", requestId="q1")]
+        path = self.put("s4", [dict(r, sessionId="s4") for r in recs])
+        res = excise.make_clean_copy(path, "s4")
         self.assertFalse(res["written"])
-        if os.name == "posix":
-            with open(lock, "w") as fh:
-                fh.write("999999999")                      # a process that cannot exist
-            self.assertTrue(excise.make_clean_copy(self.path, "s1", wait_s=0)["written"])
-            self.assertFalse(os.path.exists(lock))
+        self.assertTrue(any("ahead" in p for p in res["problems"]), res["problems"])
 
     def test_a_failed_copy_leaves_no_temp_file_and_stale_ones_are_swept(self):
         d = os.path.dirname(self.path)
@@ -467,11 +542,35 @@ class Wire(unittest.TestCase):
         finally:
             providers.ResponseReader.MAX_EVENT = saved
 
+    def test_an_event_of_unexpected_shape_is_skipped_not_fatal(self):
+        raw = (b'data: {"choices": 5}\n\n'
+               b'data: {"choices": [{"finish_reason": ["odd"]}]}\n\n'
+               b'data: {"choices": [{"finish_reason": "content_filter"}]}\n\n')
+        self.assertEqual(read("openai", raw, "text/event-stream", 3).kind, "filtered")
+        self.assertEqual(read("openai", b'data: {"choices": 5}\n\n', "text/event-stream").kind, "unknown")
+
     def test_a_compressed_body_is_unknown_not_ok(self):
         r = providers.ResponseReader("anthropic", "text/event-stream", "gzip")
         r.feed(b"\x1f\x8b\x08\x00garbage")
         o = r.close()
         self.assertEqual((o.kind, o.reason), ("unknown", "content_encoding"))
+
+
+class Odd(http.server.BaseHTTPRequestHandler):
+    """An OpenAI-compatible upstream whose events are not the shape the reader expects."""
+    protocol_version = "HTTP/1.1"
+    BODY = b'data: {"choices": 5}\n\ndata: {"id": "x", "choices": [{"delta": {"content": "hi"}}]}\n\n'
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Content-Length", str(len(self.BODY)))
+        self.end_headers()
+        self.wfile.write(self.BODY)
 
 
 class Dying(http.server.BaseHTTPRequestHandler):
@@ -501,16 +600,58 @@ class Framing(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.up = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Dying))
+        cls.odd = serve(http.server.ThreadingHTTPServer(("127.0.0.1", 0), Odd))
         cls.signals = []
-        routes = {"anthropic": ("anthropic", f"http://127.0.0.1:{cls.up.server_address[1]}")}
+        routes = {"anthropic": ("anthropic", f"http://127.0.0.1:{cls.up.server_address[1]}"),
+                  "openai": ("openai", f"http://127.0.0.1:{cls.odd.server_address[1]}")}
         cls.px = serve(proxy.ProxyServer(("127.0.0.1", 0), routes, cls.signals.append, timeout_s=10))
         cls.port = cls.px.server_address[1]
 
     @classmethod
     def tearDownClass(cls):
-        for s in (cls.px, cls.up):
+        for s in (cls.px, cls.up, cls.odd):
             s.shutdown()
             s.server_close()
+
+    def test_a_response_the_reader_cannot_parse_still_reaches_the_agent_whole(self):
+        n = len(self.signals)
+        c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        c.request("POST", "/openai/v1/chat/completions", body="{}")
+        got = c.getresponse().read()
+        c.close()
+        self.assertEqual(got, Odd.BODY)
+        for _ in range(50):
+            if len(self.signals) > n:
+                break
+            time.sleep(0.02)
+        self.assertIn(self.signals[n]["kind"], ("ok", "unknown"))
+
+    def test_a_404_with_a_body_does_not_desync_the_connection(self):
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=5)
+        try:
+            s.sendall(b"POST /nowhere/v1/x HTTP/1.1\r\nHost: x\r\nContent-Length: 13\r\n\r\n"
+                      b'{"model":"x"}GET /nowhere/again HTTP/1.1\r\nHost: x\r\n\r\n')
+            data = b""
+            while True:
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        finally:
+            s.close()
+        self.assertEqual(data.count(b"HTTP/1.1 "), 1, data)        # one answer, then closed
+        self.assertNotIn(b" 501 ", data)
+        self.assertIn(b"Connection: close", data)                   # and a pooling client is told
+
+    def test_an_oversized_body_announced_with_expect_gets_its_413_first(self):
+        saved, proxy.MAX_REQUEST = proxy.MAX_REQUEST, 10
+        try:
+            got = self.raw(b"POST /anthropic/v1/messages HTTP/1.1\r\nHost: x\r\nContent-Length: 1000000\r\n"
+                           b"Expect: 100-continue\r\n\r\n")
+        finally:
+            proxy.MAX_REQUEST = saved
+        self.assertIn(b" 413 ", got)
+        self.assertNotIn(b" 100 ", got)
 
     def raw(self, request: bytes) -> bytes:
         s = socket.create_connection(("127.0.0.1", self.port), timeout=5)

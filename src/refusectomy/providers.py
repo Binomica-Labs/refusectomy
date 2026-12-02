@@ -184,6 +184,7 @@ class ResponseReader:
         self._size = 0
         self._skip_line = False            # inside a line longer than MAX_EVENT
         self._overflow = False
+        self._odd = False                  # an event that parsed but could not be interpreted
 
     def feed(self, chunk: bytes) -> None:
         if self._encoded:
@@ -235,10 +236,21 @@ class ResponseReader:
         payload = b"\n".join(self._data).strip()
         self._data, self._size = [], 0
         if payload and payload != b"[DONE]":
-            try:
-                self._json(json.loads(payload.decode("utf-8", "replace")))
-            except ValueError:
-                pass
+            self._interpret(payload)
+
+    def _interpret(self, payload: bytes) -> None:
+        """One JSON payload into the outcome. Not JSON: skipped. JSON of a shape no
+        interpreter expected ("choices": 5, a list where a string belongs, nesting deep
+        enough to recurse out): skipped too, and remembered -- the outcome then ends as
+        "unknown" rather than "ok", and the response is never cut short over it."""
+        try:
+            ev = json.loads(payload.decode("utf-8", "replace"))
+        except (ValueError, RecursionError):
+            return
+        try:
+            self._json(ev)
+        except Exception:
+            self._odd = True
 
     def close(self) -> Outcome:
         if self._encoded:
@@ -250,10 +262,9 @@ class ResponseReader:
                 self._line(self._buf, 0, len(self._buf) - (1 if self._buf.endswith(b"\r") else 0))
             self._dispatch()               # lenient: a stream cut before its final blank line
         elif self._buf and not self._overflow:
-            try:
-                self._json(json.loads(self._buf.decode("utf-8", "replace")))
-            except ValueError:
-                pass
+            self._interpret(bytes(self._buf))
+        if self._odd and self.outcome.kind == "ok":
+            self.outcome.kind, self.outcome.reason = "unknown", "unreadable_event"
         if self._overflow and self.outcome.kind == "ok":
             self.outcome.kind = "unknown"
         self._buf = bytearray()

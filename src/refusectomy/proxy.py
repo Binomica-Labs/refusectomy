@@ -192,9 +192,37 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.send_response_only(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
+
+    def handle_expect_100(self):
+        # A client that announces its body first can be told it is too large before it
+        # sends any of it -- the only way it ever sees the 413 rather than a broken pipe.
+        n = (self.headers.get("Content-Length") or "").strip()
+        if n.isascii() and n.isdigit() and int(n) > MAX_REQUEST:
+            self.close_connection = True
+            self._reply(413, {"error": {"type": "refusectomy_proxy", "message": "request body too large"}})
+            return False
+        return super().handle_expect_100()
+
+    def _refuse_unread_body(self) -> None:
+        """After answering a request whose body was not read, stop sending and drain a
+        bounded amount, so the client reads the answer rather than a reset."""
+        try:
+            self.wfile.flush()
+            self.connection.shutdown(socket.SHUT_WR)
+            self.connection.settimeout(2)
+            left = 8 << 20
+            while left > 0:
+                data = self.connection.recv(min(65536, left))
+                if not data:
+                    break
+                left -= len(data)
+        except OSError:
+            pass
 
     def _body(self) -> bytes | None:
         """The request body, framed strictly: anything ambiguous is a ValueError (400), not
@@ -246,9 +274,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         name, _, rest = self.path.lstrip("/").partition("/")
         route = self.server.routes.get(name)
         if not route:
+            # The body is not read, so the connection cannot carry another request.
+            self.close_connection = True
             known = ", ".join("/" + r for r in self.server.routes)
-            return self._reply(404, {"error": {"type": "refusectomy_proxy",
-                                               "message": f"unknown route /{name}; known: {known}"}})
+            self._reply(404, {"error": {"type": "refusectomy_proxy",
+                                        "message": f"unknown route /{name}; known: {known}"}})
+            return self._refuse_unread_body()
         provider, base = route
         up = urllib.parse.urlsplit(base)
         target = up.path.rstrip("/") + "/" + rest
@@ -256,8 +287,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = self._body()
         except _TooLarge:
             self.close_connection = True
-            return self._reply(413, {"error": {"type": "refusectomy_proxy",
-                                               "message": "request body too large"}})
+            self._reply(413, {"error": {"type": "refusectomy_proxy",
+                                        "message": "request body too large"}})
+            return self._refuse_unread_body()
         except (ValueError, OSError):
             # Malformed framing must get an answer, not a dead thread and a client timeout.
             self.close_connection = True
@@ -305,6 +337,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             except OSError:
                 has_body, self.close_connection = False, True      # the client already left
                 reader.outcome.finish("client_closed")
+            feeding = True
             while has_body:
                 try:
                     data = resp.read1(65536)
@@ -314,9 +347,13 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     reader.outcome.mark("error", f"upstream_{type(e).__name__}")
                     self.close_connection = True
                     break
-                if data:
-                    reader.feed(data)
-                elif resp.length:
+                if data and feeding:
+                    try:
+                        reader.feed(data)
+                    except Exception:            # the reader is observation; never the relay
+                        feeding = False
+                        reader.outcome.mark("unknown", "reader_error")
+                if not data and resp.length:
                     # End of body with bytes still owed: read1() returns b"" here instead of
                     # raising, and forwarding the end would pass a cut-off body off as whole.
                     reader.outcome.mark("error", "upstream_IncompleteRead")
@@ -333,13 +370,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     break
         finally:
             conn.close()
-        out = reader.close()
+        try:
+            out = reader.close()
+        except Exception:
+            out = reader.outcome
+            out.mark("unknown", "reader_error")
         if resp.status >= 400 and out.kind == "ok":
             out.kind, out.reason = "error", f"http_{resp.status}"
         rid = resp.getheader("request-id") or resp.getheader("x-request-id")
         self._emit(provider, name, rest, resp.status, out, rid, body, t0)
 
-    def _emit(self, provider, name, rest, status, out: Outcome, rid, body, t0) -> None:
+    def _emit(self, *a) -> None:
+        try:                                      # a signal that cannot be built costs itself only
+            self._signal(*a)
+        except Exception:
+            pass
+
+    def _signal(self, provider, name, rest, status, out: Outcome, rid, body, t0) -> None:
         ua = (self.headers.get("User-Agent") or "").split(" ")[0][:80]
         sig = {"ts": _now(), "source": "proxy", "provider": provider,
                "route": f"/{name}/{rest.split('?')[0]}", "method": self.command,
@@ -349,7 +396,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if out.kind in ("refusal", "filtered", "recitation") and body:
             try:
                 text = last_user_text(provider, json.loads(body))
-            except ValueError:
+            except (ValueError, RecursionError):
                 text = ""
             if text:
                 from refusectomy.claude_code import fingerprint

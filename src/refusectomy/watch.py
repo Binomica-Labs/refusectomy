@@ -189,7 +189,7 @@ class Watcher:
                 if time.time() - os.path.getmtime(path) < self.quiet_s:
                     continue
                 from refusectomy import excise
-                res = excise.make_clean_copy(path, sid, wait_s=0)
+                res = excise.make_clean_copy(path, sid, wait_s=0, reuse="decline")
             except Exception:
                 res = None
             if res and res.get("busy"):

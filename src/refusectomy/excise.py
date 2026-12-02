@@ -280,10 +280,12 @@ def _lines(path: str, limit: int | None = None):
             yield line, n
 
 
-def _survey(path: str) -> tuple[set, str | None, int]:
-    """Pass 1: the declined request ids, the session's id, and the bytes a copy covers.
-    Only a line naming a refusal can mark one, so only those are parsed."""
-    declined, sid, consumed = set(), None, 0
+def _survey(path: str, agent_rids=frozenset()) -> tuple[set, str | None, int, bool]:
+    """Pass 1: the declined request ids, the session's id, the bytes a copy covers, and
+    whether a declined background agent's notice is here. Only a line naming a refusal
+    can mark one, and only a queued command can be such a notice, so only those parse."""
+    declined, sid, consumed, agent_notice = set(), None, 0, False
+    agent_b = [x.encode() for x in agent_rids]
     for line, n in _lines(path):
         consumed += n
         if sid is None:
@@ -294,7 +296,10 @@ def _survey(path: str) -> tuple[set, str | None, int]:
             r = cc._loads(line)
             if isinstance(r, dict) and _declines(r):
                 declined.add(_declines(r))
-    return declined, sid, consumed
+        if agent_b and not agent_notice and b"queued_command" in line and any(x in line for x in agent_b):
+            r = cc._loads(line)
+            agent_notice = isinstance(r, dict) and _is_agent_notice(r, agent_rids)
+    return declined, sid, consumed, agent_notice
 
 
 def _enc(v) -> bytes | None:
@@ -357,6 +362,8 @@ def _stream(path: str, out, source_sid: str, new_sid: str, declined: set, agent_
     n = dict.fromkeys(COUNTS, 0)
     n["declined_requests"] = len(declined)
     gone: dict = {}                     # removed uuid -> its parentUuid
+    seen: set = set()                   # every uuid read so far
+    ahead: set = set()                  # parents kept records named before they appeared
     calls: set = set()
     problems: list = []
     agent_b = [x.encode() for x in agent_rids]
@@ -373,6 +380,10 @@ def _stream(path: str, out, source_sid: str, new_sid: str, declined: set, agent_
         if isinstance(u, str) and u:
             p = r.get("parentUuid")
             gone[u] = p if isinstance(p, str) else None
+            if u in ahead:
+                # Claude Code writes a parent before its children; a link that points ahead
+                # to something removed cannot be re-linked in one pass, so no copy is made.
+                problems.append(f"a record links ahead to {u}, which is removed")
 
     if out is not None:
         out.write(_dump({"type": "derived-from", "v": 1, "sessionId": new_sid,
@@ -385,6 +396,8 @@ def _stream(path: str, out, source_sid: str, new_sid: str, declined: set, agent_
             if out is not None:
                 out.write(line)
             continue
+        if isinstance(r.get("uuid"), str):
+            seen.add(r["uuid"])
         t, m = r.get("type"), _msg(r)
         if t == "assistant" and (_rid(r) in declined or m.get("stop_reason") == "refusal"):
             synthetic = (r.get("requestedModel") or m.get("model")) == "<synthetic>"
@@ -427,6 +440,8 @@ def _stream(path: str, out, source_sid: str, new_sid: str, declined: set, agent_
                 n["relinked"] += 1
                 if change[key] in gone:
                     problems.append(f"{key} of {r.get('uuid')} cannot be re-linked (a cycle)")
+            elif isinstance(v, str) and v not in seen:
+                ahead.add(v)
         n["kept_records"] += 1
         if out is not None:
             out.write(_kept(line, r, change, new_sid))
@@ -471,6 +486,12 @@ def _ledger_add(entry: dict) -> None:
         os.close(fd)
 
 
+try:
+    import fcntl
+except ImportError:                      # Windows: fall back to an exclusive-create lock file
+    fcntl = None
+
+
 def _stale(lock: str) -> bool:
     """A lock older than any copy takes, or (POSIX) one whose process is gone."""
     try:
@@ -494,11 +515,29 @@ def _stale(lock: str) -> bool:
 @contextlib.contextmanager
 def _lock(name: str, wait_s: float):
     """One writer per session: the hook and `watch --excise` can both decide to copy the
-    same decline, and two copies would each retire the other's."""
+    same decline, and two copies would each retire the other's. On POSIX this is a kernel
+    lock (flock): it is released when its holder exits, killed or not, so no lock is ever
+    stale and none has to be broken. The file itself stays, empty, and is reused."""
     d = os.path.join(cc.REPORT_DIR, "locks")
     os.makedirs(d, exist_ok=True)
     path = os.path.join(d, re.sub(r"[^A-Za-z0-9_.-]", "_", name)[:200] + ".lock")
     deadline = time.monotonic() + max(0.0, wait_s)
+    if fcntl is not None:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        yield False
+                        return
+                    time.sleep(0.05)
+            yield True
+        finally:
+            os.close(fd)                  # closing releases the lock
+        return
     while True:
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
@@ -537,15 +576,19 @@ def _sweep_tmp(d: str) -> None:
                     os.remove(p)
 
 
-def _current_copy(sid: str, digest: str, consumed: int) -> dict | None:
-    """This session's newest copy, when it was cut from exactly what the source holds now
-    (the same declines, the same length) and nobody has resumed it: another copy would be
-    the same transcript under a new id, and would retire the one already named."""
+def _current_copy(sid: str, digest: str, consumed: int, by_decline: bool = False) -> dict | None:
+    """This session's newest copy, when nobody has resumed it and it was cut for the same
+    declines -- and, unless `by_decline`, from the same length of source. Another copy would
+    be the same transcript under a new id, and would retire the one already named.
+
+    `by_decline` is for a copy nobody asked for at this moment (the watch): a copy the hook
+    just named stays the copy, even though the session has since gained a record or two."""
     for e in reversed(ledger()):
         if e.get("source_session") != sid:
             continue
         try:
-            same = (e.get("declined") == digest and e.get("source_bytes") == consumed
+            same = (e.get("declined") == digest
+                    and (by_decline or e.get("source_bytes") == consumed)
                     and os.path.getsize(e.get("path") or "") == e.get("bytes"))
         except (OSError, TypeError):
             same = False
@@ -554,22 +597,25 @@ def _current_copy(sid: str, digest: str, consumed: int) -> dict | None:
 
 
 def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = False,
-                    replace_previous: bool = True, wait_s: float = 10.0) -> dict:
+                    replace_previous: bool = True, wait_s: float = 10.0,
+                    reuse: str = "exact") -> dict:
     """Write the excised copy beside the source transcript; return what was done.
 
     plan()'s decisions, made in two streaming passes -- which requests were declined, then
     each line in order -- so memory stays flat however large the session, and every kept
-    line is the source's own bytes. `wait_s` bounds the wait for another writer.
+    line is the source's own bytes. `wait_s` bounds the wait for another writer. `reuse`
+    "decline" returns the newest unresumed copy made for the same declines even if the
+    source has grown since (see _current_copy); "exact" only when nothing changed.
     """
-    declined, seen_sid, consumed = _survey(path)
+    agent_rids = agent_declines(path)
+    declined, seen_sid, consumed, agent_notice = _survey(path, agent_rids)
     sid = source_sid or seen_sid or os.path.splitext(os.path.basename(path))[0]
     new_sid = str(uuid.uuid4())
     res = {"source_session": sid, "fork_session": new_sid, "problems": [], "written": False,
            "path": os.path.join(os.path.dirname(path), f"{new_sid}.jsonl"),
            "project": cc.project_of(path), "removed": dict.fromkeys(COUNTS, 0), "declines": 0}
-    if not declined:
-        return res
-    agent_rids = agent_declines(path)
+    if not declined and not agent_notice:
+        return res                          # nothing of a decline's here to remove
     if dry_run:
         n, problems = _stream(path, None, sid, new_sid, declined, agent_rids, consumed)
         res.update(removed=n, problems=problems, declines=n["refusal_records"])
@@ -580,7 +626,7 @@ def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = Fa
         if not held:
             res.update(busy=True, problems=["another copy of this session is being written"])
             return res
-        prev = _current_copy(sid, digest, consumed)
+        prev = _current_copy(sid, digest, consumed, by_decline=(reuse == "decline"))
         if prev:
             res.update({k: prev[k] for k in ("fork_session", "path", "removed", "declines", "bytes")
                         if k in prev}, written=True, reused=True)
@@ -691,7 +737,8 @@ def main(argv: list[str] | None = None) -> int:
         print("refusectomy excise: another copy of this session is being written; try again shortly",
               file=sys.stderr)
         return 1
-    elif not res["removed"]["declined_requests"] and not res.get("reused"):
+    elif not (res["removed"]["declined_requests"] or res["removed"].get("agent_notices")) \
+            and not res.get("reused"):
         print(f"session {sid}: no declines -- nothing to excise.")
     elif res["problems"]:
         print("refusectomy excise: no copy written:", file=sys.stderr)

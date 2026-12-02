@@ -109,8 +109,9 @@ classifier reacts to it, so the classifier still sees everything you actually as
 that each read one line at a time, so memory stays flat however large the session is. Asking
 again when nothing has changed returns the same copy, and only one copy of a session is written
 at a time. Resuming the copy starts on your default model, which also releases the
-refusal-fallback lock. The hook makes copies of sessions up to 512 MB itself; for a larger one it
-names `refusectomy excise` rather than risk its timeout.
+refusal-fallback lock. The hook makes copies of sessions up to 150 MB itself; for a larger one it
+names `refusectomy excise` rather than risk its timeout. When a refusal ends the turn, the
+notification goes out before the copy starts, and a second one names the copy.
 
 This was verified end to end: Claude Code resumes a cleaned copy. Asked whether any earlier message
 mentioned a safety classifier, the model in the cleaned copy says no, and the same session

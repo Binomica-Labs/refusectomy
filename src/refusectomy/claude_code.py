@@ -2268,8 +2268,9 @@ GUARD_VERSION = 2
 GUARD_KEEP = 500            # per-session state files kept; the least recently used go first
 # The hook writes a clean copy itself only up to this size: a bigger one could outlast the
 # hook's timeout, and the warning matters more than the copy. Above it, the warning names
-# `refusectomy excise` instead.
-EXCISE_IN_HOOK_MAX = 512 << 20
+# `refusectomy excise` instead. A session of many small records copies at ~40 MB/s (4.8 s
+# for 200 MiB, measured), so this keeps the worst case near 4 s inside a 10 s timeout.
+EXCISE_IN_HOOK_MAX = 150 << 20
 # A saved row's field types. State a hook reads on every turn end must never be able to
 # crash it, so anything that does not match is distrusted and recounted from the start.
 _ROW_KINDS = {"ref": (str, str, int, (str, type(None)), bool),     # ts, model, context, category, subagent
@@ -2352,21 +2353,25 @@ def _tail_sum(path: str, off: int) -> str:
         return hashlib.blake2s(fh.read(min(64, off)), digest_size=8).hexdigest()
 
 
-def _guard_resume(st: dict, files: list[str]) -> tuple[dict, dict]:
-    """(aggregates, offsets) to continue this session's count from -- or empty ones, read
-    from the start, when the saved state cannot be trusted: another version, a malformed
-    field, or a transcript replaced or rewritten since. Recounting is always safe: the
-    aggregates are keyed by request and warning record, so reading a line twice changes
-    nothing; the offsets only save the work."""
-    fresh: tuple[dict, dict] = ({"ref": {}, "evs": {}, "last": None, "main": None}, {})
+def _guard_resume(st: dict, files: list[str]) -> tuple[dict, dict, bool]:
+    """(aggregates, offsets, keys_ok) to continue this session's count from -- or empty
+    aggregates, read from the start, when the saved state cannot be trusted: another
+    version, a malformed field, or a transcript replaced or rewritten since. Recounting is
+    always safe: the aggregates are keyed by request and warning record, so reading a line
+    twice changes nothing; the offsets only save the work.
+
+    keys_ok says whether the saved keys -- which declines were already reported -- can be
+    believed. They can when only a transcript changed underneath; not when the rows
+    themselves are malformed, and then only the saved totals are compared."""
+    fresh = {"ref": {}, "evs": {}, "last": None, "main": None}
     if st.get("v") != GUARD_VERSION:
-        return fresh
+        return fresh, {}, False
+    ref, evs, last, main = st.get("ref"), st.get("evs"), st.get("last"), st.get("main")
+    keys_ok = (isinstance(ref, dict) and all(_row_ok(r, _ROW_KINDS["ref"]) for r in ref.values())
+               and isinstance(evs, dict) and all(_row_ok(r, _ROW_KINDS["evs"]) for r in evs.values()))
+    if not (keys_ok and all(x is None or _row_ok(x, _ROW_KINDS["turn"]) for x in (last, main))):
+        return fresh, {}, keys_ok
     try:
-        ref, evs, last, main = st["ref"], st["evs"], st.get("last"), st.get("main")
-        if not (isinstance(ref, dict) and all(_row_ok(r, _ROW_KINDS["ref"]) for r in ref.values())
-                and isinstance(evs, dict) and all(_row_ok(r, _ROW_KINDS["evs"]) for r in evs.values())
-                and all(x is None or _row_ok(x, _ROW_KINDS["turn"]) for x in (last, main))):
-            return fresh
         offsets = {}
         for f, (off, ino, dev, tail) in st["files"].items():
             if f not in files:
@@ -2374,11 +2379,11 @@ def _guard_resume(st: dict, files: list[str]) -> tuple[dict, dict]:
             s = os.stat(f)
             if not (isinstance(off, int) and 0 <= off <= s.st_size and (s.st_ino, s.st_dev) == (ino, dev)
                     and _tail_sum(f, off) == tail):
-                return fresh
+                return fresh, {}, True
             offsets[f] = off
-        return {"ref": dict(ref), "evs": dict(evs), "last": last, "main": main}, offsets
+        return {"ref": dict(ref), "evs": dict(evs), "last": last, "main": main}, offsets, True
     except Exception:
-        return fresh
+        return fresh, {}, True
 
 
 def _guard_merge(agg: dict, events, turnmap) -> None:
@@ -2872,7 +2877,7 @@ def cmd_guard(args):
     subs = sorted(glob.glob(os.path.join(os.path.splitext(path)[0], "subagents", "*.jsonl")))
     files = [path] + subs
     st = _guard_load(sid)
-    agg, offsets = _guard_resume(st, files)
+    agg, offsets, keys_ok = _guard_resume(st, files)
     stamps = {}
     for f in files:                      # identity before reading: a swap mid-read shows next time
         try:
@@ -2914,7 +2919,19 @@ def cmd_guard(args):
     stamp = dt.datetime.now(dt.timezone.utc).isoformat()
     state = {"v": GUARD_VERSION, "n": n_ref, "ev": n_ev, "sub": n_sub, "ts": stamp,
              "files": files_state, **agg}
-    rose = n_ref > seen_ref or n_ev > seen_ev
+    # What is new is what was not reported before. A v2 state keeps the reported keys, so
+    # compare those: a recount that loses old keys (a rewritten subagent log, say) could
+    # otherwise hide a new decline behind an unchanged total. Legacy state has only counts.
+    if keys_ok:
+        new_ref = [k for k in ref if k not in st["ref"]]
+        new_evs = [k for k in agg["evs"] if k not in st["evs"]]
+        rose = bool(new_ref or new_evs)
+        new_sub = sum(1 for k in new_ref if ref[k][4])
+        main_rose = bool(new_evs) or any(not ref[k][4] for k in new_ref)
+    else:
+        rose = n_ref > seen_ref or n_ev > seen_ev
+        new_sub = max(0, n_sub - seen_sub)
+        main_rose = n_ev > seen_ev or (n_ref - n_sub) > (seen_ref - seen_sub)
     if not (n_ref or n_ev) or not (rose or (resumed or owed) and not failure):
         if owed:
             state["owed"] = owed         # nothing new: what is owed stays owed
@@ -2922,32 +2939,34 @@ def cmd_guard(args):
             _guard_store(sid, state)
         return 0
 
-    new_sub = max(0, n_sub - seen_sub)
-    main_rose = n_ev > seen_ev or (n_ref - n_sub) > (seen_ref - seen_sub)
     last = max(ref.values(), key=lambda r: _ts(r[0])) if ref else agg["last"]
     now = agg["main"][1] if agg["main"] else ""
     fbe = sorted((r for r in agg["evs"].values() if r[2]), key=lambda r: _ts(r[0]))
     latched = (fbe[0][3], now) if fbe else None
     cats = [r[3] for r in ref.values()] + [r[1] for r in agg["evs"].values()]
-    copy, note = None, None
     from refusectomy import excise
-    if excise.enabled(getattr(args, "excise", False)):
-        if owed == "excising":
-            note = "run `refusectomy excise` (making one outlasted the hook last time)"
-        elif os.path.getsize(path) > EXCISE_IN_HOOK_MAX:
-            note = "this session is too large to copy inside the hook: run `refusectomy excise`"
-        else:
-            # Saved first: if the copy outlives the hook's timeout, the next turn still
-            # owes this warning -- and does not try the same copy again.
-            _guard_store(sid, dict(state, owed="excising"))
-            try:      # excision is a convenience; it must never cost the warning
-                res = excise.make_clean_copy(path, sid, wait_s=3.0)
-                copy = res["fork_session"] if res.get("written") else None
-            except Exception:
-                copy = None
+    want_copy = excise.enabled(getattr(args, "excise", False))
+    too_big = want_copy and os.path.getsize(path) > EXCISE_IN_HOOK_MAX
+
+    def make_copy():
+        # Saved first: if the copy outlives the hook's timeout, the next turn still owes
+        # the warning -- and does not try the same copy again.
+        _guard_store(sid, dict(state, owed="excising"))
+        try:      # excision is a convenience; it must never cost the warning
+            res = excise.make_clean_copy(path, sid, wait_s=3.0)
+            return res["fork_session"] if res.get("written") else None
+        except Exception:
+            return None
+
     if failure:
-        _guard_store(sid, dict(state, owed=True))
-        if _notify_enabled():
+        # Nothing printed here is shown, and the hook can still be cut off by its timeout,
+        # so the in-app warning is owed and the notification sent before any copy starts.
+        # A copy killed on an earlier turn stays marked, so it is not retried.
+        keep = "excising" if owed == "excising" else True
+        _guard_store(sid, dict(state, owed=keep))
+        notify_on = _notify_enabled()
+        from refusectomy.proxy import notify
+        if notify_on:
             cat = "/".join(sorted({c for c in cats if c}))
             home = os.path.expanduser("~")
             where = cwd if cwd != home and cwd.startswith(home + os.sep) else project_of(path)
@@ -2958,11 +2977,22 @@ def cmd_guard(args):
             lines = [f"{what} ended the turn in {where}" + (f" ({cat})" if cat else "") + "."]
             if latched and all(latched) and latched[0] != latched[1]:
                 lines.append(f"Claude Code moved the session to {latched[1]} until /clear or /model.")
-            if copy:
-                lines.append(f"Clean copy: /resume {copy}")
-            from refusectomy.proxy import notify
             notify("refusectomy", "\n".join(lines), wait_s=2.0)
+        if want_copy and keep is True and not too_big:
+            copy = make_copy()
+            _guard_store(sid, dict(state, owed=True))
+            if copy and notify_on:
+                notify("refusectomy", f"Clean copy without the decline's debris: /resume {copy}",
+                       wait_s=2.0)
         return 0
+    copy, note = None, None
+    if want_copy:
+        if owed == "excising":
+            note = "run `refusectomy excise` (making one outlasted the hook last time)"
+        elif too_big:
+            note = "this session is too large to copy inside the hook: run `refusectomy excise`"
+        else:
+            copy = make_copy()
     msg = guard_message(n_ev, n_ref, cats, now or (last[1] if last else ""),
                         last[2] if last else 0, load_profile(),
                         resumed=resumed, fallback=latched, subagent_refusals=n_sub,

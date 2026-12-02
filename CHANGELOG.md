@@ -39,16 +39,28 @@ Measured on a 313-transcript, 1.7 GB corpus:
   rewritten, with identical matches.
 
 ### Harder to break
+An independent review of this release found ten problems, all fixed here. Each fix, like every
+other in this release, has a test that fails when the bug is put back: 38 of 38.
+
 - `excise`:
   - A lone UTF-16 surrogate (half an emoji, cut off) no longer crashes the copy.
   - A failed copy leaves no temp file, and stale ones are swept.
   - It checks for free disk space first.
-  - One writer per session; asking again with nothing new returns the same copy.
+  - One writer per session, under a kernel lock that a killed holder cannot leave behind.
+  - Asking again with nothing new returns the same copy, and `watch` reuses the copy the hook
+    already named rather than replacing it.
+  - A session whose only decline was a background agent's now gets a copy.
+  - A parent link that points ahead to removed debris stops the copy instead of dangling.
+  - Claude Code's refusal-retry note is recognised by its flag, whatever its wording.
   - The ledger survives a damaged line.
 - Hook:
   - Its saved state is type-checked; anything malformed is recounted, never fatal.
   - A copy that outlives the hook's timeout leaves the warning owed rather than retried forever.
-  - Sessions over 512 MB are not copied inside the hook.
+  - On `StopFailure` the notification goes out before any copy starts, so a slow copy can't
+    cost the only warning possible there.
+  - Sessions over 150 MB are not copied inside the hook.
+  - New declines are found by key, not by total, so a recount that loses old keys can't hide
+    one.
   - A `SessionStart` after a compaction no longer repeats the resume warning.
 - `watch`:
   - A fork's copied history is not reported again.
@@ -61,7 +73,11 @@ Measured on a 313-transcript, 1.7 GB corpus:
   - Event size is bounded.
   - A compressed body is reported as `unknown` rather than `ok`.
 - Proxy, connections:
-  - Strict request framing (400) and a 128 MB request cap (413).
+  - An upstream response of an unexpected shape is relayed whole and logged as `unknown`. It
+    used to cut the stream off mid-response.
+  - A 404 closes its connection, so the request after it is not misread.
+  - Strict request framing (400) and a 128 MB request cap (413), announced before the upload
+    when the client sends `Expect: 100-continue`.
   - An upstream that hangs up mid-response is recorded as an error, and the agent sees a broken
     stream instead of a clean end.
   - At most 64 connections, and idle keep-alive connections time out.
