@@ -216,7 +216,7 @@ test('no Python: said once, and the guard stays out of the way', async ($, on) =
   expect(seen.runs).toHaveLength(0)
   expect(rows.appended()).toHaveLength(0)
   expect(seen.logs).toHaveLength(0)
-  expect(seen.toasts).toEqual(['needs Python 3.10 or newer on your PATH.'])
+  expect(seen.toasts).toEqual(['needs Python 3.9 or newer on your PATH.'])
 })
 
 test('/excise writes the copy, then asks to move the window to it', async ($, on) => {

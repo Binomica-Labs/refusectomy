@@ -83,7 +83,7 @@ async function findPython($: EngineInterface): Promise<string[] | null> {
   for (const exe of ['python3', 'python']) {
     try {
       const ran = await $.process.run(
-        [exe, '-I', '-c', 'import sys; sys.exit(sys.version_info < (3, 10))'],
+        [exe, '-I', '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'],
         { timeoutMs: 10_000 },
       )
       if (ran.exitCode === 0) return [exe, '-I']
@@ -104,7 +104,7 @@ async function engine(
   if (python === null) {
     if (!saidNoPython) {
       saidNoPython = true
-      $.ui.toast('needs Python 3.10 or newer on your PATH.', { timeoutMs: 10_000 })
+      $.ui.toast('needs Python 3.9 or newer on your PATH.', { timeoutMs: 10_000 })
     }
     return undefined
   }
@@ -265,7 +265,7 @@ export const register: Register = on => {
       return shown('no clean copy written (the engine did not finish).')
     }
     if (ran === undefined) {
-      return shown('no clean copy written (it needs Python 3.10 or newer on your PATH).')
+      return shown('no clean copy written (it needs Python 3.9 or newer on your PATH).')
     }
     let res: Excised
     try {

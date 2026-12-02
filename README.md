@@ -29,7 +29,7 @@ printing it.
 
 ## Install
 
-Python 3.10 or newer, no dependencies.
+Python 3.9 or newer (macOS ships 3.9), no dependencies.
 
 In Claude Code, type:
 

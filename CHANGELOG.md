@@ -7,8 +7,8 @@ to break; and a refusal that ends a turn is no longer missed.
 
 ### In Claude Code: one line to install, nothing to copy
 - `/plugin install refusectomy --marketplace Binomica-Labs/refusectomy` installs it. The
-  plugin runs the engine it carries, so it needs only Python 3.10 or newer on `PATH`: no
-  settings file to edit, nothing to install with pip.
+  plugin runs the engine it carries, so it needs only Python 3.9 or newer on `PATH` (3.9 is
+  what macOS's developer tools ship): no settings file to edit, nothing to install with pip.
 - A decline is shown in the transcript as the turn ends, a turn a refusal ended included,
   which no settings hook can show, and the status line keeps the session's count. Neither
   reaches the model.

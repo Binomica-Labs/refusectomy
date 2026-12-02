@@ -9,7 +9,7 @@ description = "Find, explain and live-monitor model refusals in CLI coding agent
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
-requires-python = ">=3.10"
+requires-python = ">=3.9"
 authors = [
     { name = "Sebastian S. Cocioba" },
     { name = "Binomica Labs" },

@@ -117,7 +117,11 @@ def transcript_files(cwd_filter: str | None = None) -> list[str]:
     return sorted(set(out))
 
 
-@dataclass(slots=True)
+# Slots keep a large corpus's records small; Python 3.9, which macOS ships, lacks them.
+_SLOTS = {"slots": True} if sys.version_info >= (3, 10) else {}
+
+
+@dataclass(**_SLOTS)
 class Turn:
     """One assistant API result, refusal or not."""
     uuid: str = ""
@@ -185,7 +189,7 @@ def project_of(path: str) -> str:
     return os.path.basename(d)
 
 
-@dataclass(slots=True)
+@dataclass(**_SLOTS)
 class Event:
     """One refusal EVENT, keyed off Claude Code's own system warning record.
 
