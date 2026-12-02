@@ -9,11 +9,14 @@ type Engine = (args: readonly string[], stdin: string | undefined) => Out
 
 const WARNING = 'refusectomy: 2nd decline in this session (bio).\n  Or carry on ...'
 
-type Opts = { python?: boolean; loads?: (id: string) => object; surfaces?: string[] }
+// only: the one interpreter name that answers the probe (default: any).
+type Opts = { python?: boolean; only?: string; loads?: (id: string) => object; surfaces?: string[] }
 
 function world(on: On, engine: Engine, opts: Opts = {}) {
   const seen = {
     runs: [] as { args: readonly string[]; stdin: string | undefined }[],
+    // The interpreter each engine run went through: what comes before launch.py.
+    via: [] as string[][],
     status: [] as (string | undefined)[],
     toasts: [] as string[],
     logs: [] as string[],
@@ -28,10 +31,12 @@ function world(on: On, engine: Engine, opts: Opts = {}) {
   on('process.run', (_, e) => {
     if (e.argv.includes('-c')) {
       // the interpreter probe
-      return { value: ran({ exitCode: opts.python === false ? 1 : 0, stdout: '' }) }
+      const ok = opts.python !== false && (opts.only === undefined || e.argv[0] === opts.only)
+      return { value: ran({ exitCode: ok ? 0 : 1, stdout: '' }) }
     }
     const at = e.argv.findIndex(a => a.endsWith('/hooks/launch.py'))
     const args = e.argv.slice(at + 1)
+    seen.via.push(e.argv.slice(0, at))
     seen.runs.push({ args, stdin: e.init?.stdin })
     seen.order.push('engine')
     return { value: ran(engine(args, e.init?.stdin)) }
@@ -226,6 +231,18 @@ test('no Python: said once, and the guard stays out of the way', async ($, on) =
   expect(rows.appended()).toHaveLength(0)
   expect(seen.logs).toHaveLength(0)
   expect(seen.toasts).toEqual(['needs Python 3.9 or newer on your PATH.'])
+})
+
+test('where only the py launcher answers (Windows), the engine runs through it', async ($, on) => {
+  const seen = world(on, () => silent, { only: 'py' })
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.via).toEqual([['py', '-3', '-I']])
+})
+
+test('python3 is preferred where it answers', async ($, on) => {
+  const seen = world(on, () => silent)
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.via).toEqual([['python3', '-I']])
 })
 
 test('/excise writes the copy, then asks to move the window to it', async ($, on) => {

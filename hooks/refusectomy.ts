@@ -81,14 +81,18 @@ let saidNoPython = false
 // Checks begun since this module loaded.
 let checks = 0
 
+// The names a Python 3.9+ goes by, in order. On Windows `python3` and `python` can be the
+// Store's placeholders, which exit non-zero, and the launcher `py -3` is the one installed.
+const PYTHONS: readonly (readonly string[])[] = [['python3'], ['python'], ['py', '-3']]
+
 async function findPython($: EngineInterface): Promise<string[] | null> {
-  for (const exe of ['python3', 'python']) {
+  for (const exe of PYTHONS) {
     try {
       const ran = await $.process.run(
-        [exe, '-I', '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'],
+        [...exe, '-I', '-c', 'import sys; sys.exit(sys.version_info < (3, 9))'],
         { timeoutMs: 10_000 },
       )
-      if (ran.exitCode === 0) return [exe, '-I']
+      if (ran.exitCode === 0) return [...exe, '-I']
     } catch {
       // not on PATH under this name
     }

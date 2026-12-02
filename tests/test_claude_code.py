@@ -22,8 +22,8 @@ sys.path.insert(0, os.path.join(REPO, "src"))
 import refusectomy.claude_code as rd  # noqa: E402
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
-# Synthetic, and longer than trace's 60-character inline limit, so no default surface
-# may print it. (Messages of 60 characters or fewer are shown inline by design.)
+# Synthetic. No default surface may print a refused message: only a bare control token
+# such as "continue" is named, and `trace --inline-chars N` is the opt-in for short ones.
 REFUSED = "please refactor the parser, add tests for it, and document every edge case"
 
 

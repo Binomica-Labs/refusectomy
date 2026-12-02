@@ -6,6 +6,7 @@ Code writes them -- compact JSON, one record per line -- because the fast paths 
 that layout. The spaced fixtures elsewhere exercise the slow path every other layout takes.
 """
 import contextlib
+import glob
 import http.client
 import http.server
 import io
@@ -401,11 +402,22 @@ class Copy(Compact):
 
     def test_the_watch_keeps_the_copy_the_hook_just_named(self):
         named = excise.make_clean_copy(self.path, "s1")            # the hook's, in its warning
-        with open(self.path, "a") as fh:                            # the session gains a record
-            fh.write(compact(R("a5", "a4", "assistant", requestId="q5", message={"stop_reason": "end_turn"})) + "\n")
+        with open(self.path, "a") as fh:                            # the hook's own bookkeeping
+            fh.write(compact(R("h5", "a4", "attachment", attachment={"type": "hook_success", "stdout": "{}"})) + "\n")
+            fh.write(compact(R("d5", "h5", "system", subtype="turn_duration", durationMs=5)) + "\n")
         watched = excise.make_clean_copy(self.path, "s1", wait_s=0, reuse="decline")
         self.assertEqual((watched["fork_session"], watched.get("reused")), (named["fork_session"], True))
         self.assertTrue(os.path.exists(named["path"]))
+
+    def test_the_watch_cuts_a_new_copy_once_a_turn_was_added(self):
+        named = excise.make_clean_copy(self.path, "s1")
+        with open(self.path, "a") as fh:                            # the person carried on
+            fh.write(compact(R("u5", "a4", "user", message={"role": "user", "content": "next"})) + "\n")
+            fh.write(compact(R("a5", "u5", "assistant", requestId="q5", message={"stop_reason": "end_turn"})) + "\n")
+        watched = excise.make_clean_copy(self.path, "s1", wait_s=0, reuse="decline")
+        self.assertTrue(watched["written"])
+        self.assertNotEqual(watched["fork_session"], named["fork_session"])
+        self.assertIn("u5", [r.get("uuid") for r in excise._read(watched["path"])])
 
     def test_a_link_ahead_to_removed_debris_stops_the_copy_rather_than_dangle(self):
         recs = [R("u1", None, "user", message={"role": "user", "content": "go"}),
@@ -825,3 +837,345 @@ class Ordering(unittest.TestCase):
         late = rd.Turn(session="s", ts="2026-01-01T00:00:05.500Z", stop_reason="end_turn")
         # The later turn follows a decline, so it is not an independent observation.
         self.assertEqual(rd._independent([late, early]), [early])
+
+
+class Matching(Compact):
+    """What a copy removes is matched by structure, not by words: a message that merely
+    quotes a notice, or names a declined request, is kept."""
+
+    def copy(self, recs, agents=None):
+        path = self.put("s1", recs)
+        for agent, rid in (agents or {}).items():
+            self.subagent("s1", agent, [asst("s1", rid, 1, self.cwd, stop="refusal")])
+        res = excise.make_clean_copy(path, "s1")
+        self.assertTrue(res["written"], res["problems"])
+        got = excise._read(res["path"])
+        self.assertEqual(got[1:], excise.excise_records(recs, "s1", res["fork_session"],
+                                                        excise.agent_declines(path))[0][1:])
+        return res, [r.get("uuid") for r in got[1:]]
+
+    def decline(self, parent):
+        """A decline laid out as Claude Code writes one: the refused response, its warning,
+        the informational line, and the meta notice that hangs off that line."""
+        return [R("a2", parent, "assistant", requestId="q2", message={"stop_reason": "refusal", "content": []}),
+                R("w2", "a2", "system", subtype="model_refusal_no_fallback", requestId="q2"),
+                R("i2", "w2", "system", subtype="informational", level="notice",
+                  content="Opus 5.5's safeguards stopped the response above"),
+                R("m2", "i2", "user", isMeta=True,
+                  message={"role": "user", "content": f"API Error: {rd.REFUSAL_NOTICE}."})]
+
+    def test_a_skill_that_quotes_the_notice_is_kept_and_the_notice_goes(self):
+        body = ("Base directory for this skill: /home/u/.claude/skills/triage\n\n# Triage\n"
+                f"If a request was {rd.REFUSAL_NOTICE}, do not rephrase it; ask how to proceed.")
+        recs = [R("u1", None, "user", message={"role": "user", "content": "/triage the assay plan"}),
+                R("k1", "u1", "user", isMeta=True, message={"role": "user", "content": [{"type": "text", "text": body}]}),
+                R("a1", "k1", "assistant", requestId="q1", message={"stop_reason": "end_turn", "content": [{"type": "text", "text": "ok"}]}),
+                R("u2", "a1", "user", message={"role": "user", "content": REFUSED}),
+                *self.decline("u2"),
+                R("u3", "m2", "user", message={"role": "user", "content": "continue"})]
+        res, kept = self.copy(recs)
+        self.assertIn("k1", kept)                                   # the skill's body stays
+        self.assertNotIn("m2", kept)                                # the notice goes
+        self.assertIn("i2", kept)                                   # a display line, never sent
+        self.assertEqual(res["removed"]["meta_notices"], 1)
+
+    def test_only_the_declined_agents_failed_notice_goes(self):
+        tn = lambda u, p, text: R(u, p, "attachment", attachment={      # noqa: E731
+            "type": "queued_command", "commandMode": "task-notification", "prompt": text})
+        recs = [R("u1", None, "user", message={"role": "user", "content": "run A, B and C in the background"}),
+                tn("tA", "u1", "<task-notification><task-id>agA</task-id><status>failed</status>"
+                               "<summary>API Error ... Request ID: req_A</summary></task-notification>"),
+                # B completed, and its report quotes A's request id: it is B's work.
+                tn("tB", "tA", "<task-notification><task-id>agB</task-id><status>completed</status>"
+                               "<result>Checked A's failure (req_A); here is the corrected layout</result>"
+                               "</task-notification>"),
+                # C failed for its own reasons and quotes A's id: C was never declined.
+                tn("tC", "tB", "<task-notification><task-id>agC</task-id><status>failed</status>"
+                               "<summary>gave up after seeing req_A fail</summary></task-notification>"),
+                R("u2", "tC", "user", message={"role": "user", "content": "use B's layout"})]
+        res, kept = self.copy(recs, agents={"agA": "req_A"})
+        self.assertEqual(kept, ["u1", "tB", "tC", "u2"])
+        self.assertEqual(res["removed"]["agent_notices"], 1)
+
+
+class Retirement(Compact):
+    def test_a_copy_someone_opened_is_never_retired_however_unchanged(self):
+        path = self.declined()
+        first = excise.make_clean_copy(path, "s1")
+        # The person resumes it: the guard runs there (SessionStart) and keeps state for it,
+        # while the copy itself is still the size it was written at.
+        rc, _ = self.run_cli("guard", "--session", first["fork_session"], "--no-stdin")
+        self.assertEqual(rc, 0)
+        self.assertEqual(os.path.getsize(first["path"]), first["bytes"])
+        c = self.cwd
+        self.put("s1", [asst("s1", "r8", 8, c, stop="refusal"), refusal("s1", "r8", 9, "u3", c)], mode="a")
+        second = excise.make_clean_copy(path, "s1")
+        self.assertTrue(second["written"])
+        self.assertEqual(second.get("replaced"), [])
+        self.assertTrue(os.path.exists(first["path"]))
+
+    def test_an_unopened_earlier_copy_is_still_retired(self):
+        path = self.declined()
+        first = excise.make_clean_copy(path, "s1")
+        c = self.cwd
+        self.put("s1", [asst("s1", "r8", 8, c, stop="refusal"), refusal("s1", "r8", 9, "u3", c)], mode="a")
+        second = excise.make_clean_copy(path, "s1")
+        self.assertEqual(second.get("replaced"), [first["fork_session"]])
+        self.assertFalse(os.path.exists(first["path"]))
+
+    def test_a_copy_is_on_disk_before_it_is_named(self):
+        path = self.declined()
+        synced, real = [], os.fsync
+        os.fsync = lambda fd: synced.append(fd) or real(fd)
+        try:
+            res = excise.make_clean_copy(path, "s1")
+        finally:
+            os.fsync = real
+        self.assertTrue(res["written"])
+        self.assertTrue(synced)
+
+    def test_no_room_for_a_copy_is_said_as_such_and_fails(self):
+        self.declined()
+        real = excise.shutil.disk_usage
+        excise.shutil.disk_usage = lambda d: type("U", (), {"free": 0})()
+        err, out = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = excise.main(["--session", "s1", "--cwd", self.cwd])
+        finally:
+            excise.shutil.disk_usage = real
+        self.assertEqual(rc, 1)
+        self.assertIn("not enough free disk space", err.getvalue())
+        self.assertNotIn("no declines", out.getvalue())
+
+
+class GuardReview(Compact):
+    """What the independent review of the hook found, each pinned where it broke."""
+    hook, state = Hook.hook, Hook.state
+
+    def test_an_odd_line_never_stops_the_hook_for_the_rest_of_the_session(self):
+        c = self.cwd
+        # Nested deeper than Python 3.9's parser goes: written raw, as no parser could build it.
+        deep = ('{"type":"assistant","sessionId":"s1","requestId":"rdeep","message":{'
+                '"stop_reason":"end_turn","content":[{"type":"text","x":' + "[" * 1500 + "]" * 1500 + '}]}}')
+        odd = [{"type": "assistant", "sessionId": ["s1"], "message": {"stop_reason": "refusal"}},
+               {"type": "assistant", "sessionId": "s1", "requestId": {"r": 1}, "message": {"stop_reason": "refusal"}},
+               {"type": "assistant", "sessionId": "s1", "uuid": ["u"], "requestId": "rx",
+                "timestamp": {"t": 1}, "message": {"stop_reason": "end_turn", "content": [{"type": ["t"]}]}},
+               {"type": "system", "subtype": "model_refusal_no_fallback", "sessionId": "s1",
+                "uuid": ["w"], "requestId": ["q"], "timestamp": 5},
+               {"type": "derived-from", "sessionId": "s1", "sessions": [{"id": ["x"]}]}]
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)] + odd + [deep])
+        self.hook(path)                                      # no exception, whatever it says
+        self.put("s1", [user("s1", "u2", REFUSED, 2, c), asst("s1", "r2", 3, c, stop="refusal"),
+                        refusal("s1", "r2", 4, "u2", c)], mode="a")
+        self.assertIn("decline in this session", self.hook(path))
+        for cmd in ("scan", "profile", "audit"):
+            with contextlib.redirect_stdout(io.StringIO()):
+                rd.main([cmd])                               # the forensics read it too
+
+    def test_a_decline_whose_warning_record_lands_a_turn_later_is_told_once(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c),
+                               user("s1", "u2", REFUSED, 2, c), asst("s1", "r2", 3, c, stop="refusal")])
+        self.assertIn("no warning record yet", self.hook(path))
+        self.put("s1", [refusal("s1", "r2", 4, "u2", c)], mode="a")
+        self.assertIsNone(self.hook(path))
+
+    def test_and_the_other_way_round(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c),
+                               user("s1", "u2", REFUSED, 2, c),
+                               refusal("s1", "r2", 3, "u2", c, fallback="m-old")])
+        self.assertIn("1st decline", self.hook(path))
+        self.put("s1", [asst("s1", "r2", 4, c, stop="refusal")], mode="a")
+        self.assertIsNone(self.hook(path))
+
+    def test_the_copy_a_turn_ending_decline_was_given_is_the_one_named_after(self):
+        path = self.declined()
+        sent, real = [], desktop.notify
+        desktop.notify = lambda title, line, wait_s=0: sent.append(line)
+        try:
+            self.assertIsNone(self.hook(path, "s1", "--excise", hook_event_name="StopFailure"))
+        finally:
+            desktop.notify = real
+        copy = sent[-1].rsplit(" ", 1)[-1]
+        self.assertEqual(self.state()["copy"], copy)
+        c = self.cwd                                         # the person carries on a little
+        self.put("s1", [user("s1", "u9", "and then?", 20, c), asst("s1", "r9", 21, c)], mode="a")
+        msg = self.hook(path, "s1", "--excise")
+        self.assertIn(f"/resume {copy}", msg)                # the copy the notification named
+        self.assertEqual(len(excise.ledger()), 1)            # and no other was made
+        self.assertTrue(os.path.exists(excise.ledger()[0]["path"]))
+        self.assertIsNone(self.hook(path, "s1", "--excise"))
+
+    def test_a_copy_still_being_written_is_not_called_lost_and_the_warning_comes_once(self):
+        path = self.declined()
+        os.makedirs(rd.REPORT_DIR, exist_ok=True)
+        # The turn a refusal ended: its hook counted the decline and began a copy...
+        rd._guard_store("s1", dict(self._counted(path), owed="excising"))
+        with excise._lock("excise-s1", 0) as held:           # ...which it is still writing
+            self.assertTrue(held)
+            msg = self.hook(path, "s1", "--excise")          # the next turn's hook
+        self.assertIn("being written now", msg)
+        self.assertNotIn("outlasted", msg)
+        rd._guard_settle("s1", "c0ffee00-0000-0000-0000-000000000000")   # the first hook ends
+        self.assertNotIn("owed", self.state())
+        self.assertIsNone(self.hook(path, "s1", "--excise"))  # and nothing is told twice
+
+    def _counted(self, path):
+        self.hook(path)
+        return self.state()
+
+    def test_a_huge_first_read_goes_on_over_the_next_turns(self):
+        c = self.cwd
+        recs = [user("s1", f"u{i}", "x" * 200, i, c) for i in range(50)]
+        path = self.put("s1", recs + [user("s1", "uz", REFUSED, 60, c),
+                                      asst("s1", "rz", 61, c, stop="refusal"), refusal("s1", "rz", 62, "uz", c)])
+        saved, rd.GUARD_READ_BUDGET = rd.GUARD_READ_BUDGET, 4096
+        try:
+            said = [self.hook(path) for _ in range(6)]
+        finally:
+            rd.GUARD_READ_BUDGET = saved
+        self.assertIsNone(said[0])                           # not read that far yet
+        self.assertEqual(sum(1 for m in said if m), 1)       # told once, when it is reached
+        self.assertEqual(self.state()["files"][path][0], os.path.getsize(path))
+
+    def test_states_go_when_unused_for_long_not_when_others_arrive(self):
+        path = self.declined()
+        self.assertIsNotNone(self.hook(path))
+        d = os.path.dirname(rd._guard_path("s1"))
+        for i in range(30):
+            rd._guard_store(f"other-{i}", {"v": rd.GUARD_VERSION})
+        saved = rd.GUARD_KEEP
+        old = rd._guard_path("old")
+        rd._guard_store("old", {"v": rd.GUARD_VERSION})
+        os.utime(old, (time.time() - rd.GUARD_TTL_S - 60,) * 2)
+        try:
+            rd.GUARD_KEEP = 1000
+            rd._guard_store("newest", {"v": rd.GUARD_VERSION})
+        finally:
+            rd.GUARD_KEEP = saved
+        self.assertTrue(os.path.exists(rd._guard_path("s1")))
+        self.assertFalse(os.path.exists(old))
+        self.assertIsNone(self.hook(path))                   # no second warning
+        self.assertTrue(os.listdir(d))
+
+    def test_a_profile_of_an_unexpected_shape_costs_its_figures_not_the_warning(self):
+        path = self.declined()
+        os.makedirs(rd.REPORT_DIR, exist_ok=True)
+        with open(os.path.join(rd.REPORT_DIR, "profile.json"), "w") as fh:
+            json.dump({"events": 3, "p_after_refuse": 5, "p_after_ok": [1], "runs": {"(none)": 2}}, fh)
+        self.assertIn("1st decline", self.hook(path))
+
+    def test_untouched_subagent_logs_are_not_reopened_each_turn(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)])
+        for i in range(40):
+            self.subagent("s1", f"ag{i}", [asst("s1", f"k{i}", 2, c)])
+        self.hook(path)
+        sums, real = [], rd._tail_sum
+        rd._tail_sum = lambda f, off: sums.append(f) or real(f, off)
+        try:
+            self.put("s1", [user("s1", "u2", "next", 3, c), asst("s1", "r2", 4, c)], mode="a")
+            self.hook(path)
+        finally:
+            rd._tail_sum = real
+        self.assertEqual(sums, [path, path])                 # checked, then re-stamped: main only
+
+    def test_the_latch_is_named_only_while_the_session_is_on_the_fallback_model(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c),
+                               user("s1", "u2", REFUSED, 2, c),
+                               refusal("s1", "r2", 3, "u2", c, orig="m-new", fallback="m-old"),
+                               asst("s1", "r3", 4, c, model="m-old")])
+        self.assertIn("from m-new to m-old", self.hook(path))
+        # The person switches with /model; then a decline of the model they chose.
+        self.put("s1", [user("s1", "u4", "go", 5, c), asst("s1", "r4", 6, c, model="m-user"),
+                        user("s1", "u5", "next", 7, c), asst("s1", "r5", 8, c, model="m-user", stop="refusal"),
+                        refusal("s1", "r5", 9, "u5", c, orig="m-user")], mode="a")
+        msg = self.hook(path)
+        self.assertNotIn("m-user", [w for line in msg.splitlines() if "moved this session" in line
+                                    for w in line.split()])
+        self.assertNotIn("refusal fallback", msg)
+
+    def test_a_resumed_session_whose_only_declines_were_subagents_says_so(self):
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)])
+        self.subagent("s1", "a1", [asst("s1", "k1", 2, c, stop="refusal")])
+        self.hook(path, "s1", "--surface", "mod")
+        rc, out = self.run_cli("guard", "--surface", "mod", stdin=json.dumps(
+            {"session_id": "s1", "transcript_path": path, "cwd": c,
+             "hook_event_name": "SessionStart", "source": "resume"}))
+        msg = json.loads(out)["systemMessage"]
+        self.assertIn("1 subagent decline", msg)
+        self.assertNotIn("/excise", msg)
+
+
+class Forensics(Compact):
+    SHORT = "plate table for run 7 at 37C please"            # short, and not a control token
+
+    def run_from(self, cwd, *argv, env=None):
+        saved, here = dict(os.environ), os.getcwd()
+        os.environ.update(env or {})
+        os.chdir(cwd)
+        try:
+            return self.run_cli(*argv)
+        finally:
+            os.chdir(here)
+            os.environ.clear()
+            os.environ.update(saved)
+
+    def test_trace_names_a_control_token_and_prints_no_other_refused_text_by_default(self):
+        c = self.cwd
+        self.put("s1", [user("s1", "u1", self.SHORT, 0, c), asst("s1", "r1", 1, c, stop="refusal"),
+                        refusal("s1", "r1", 2, "u1", c), user("s1", "u2", "continue", 3, c),
+                        asst("s1", "r2", 4, c, stop="refusal"), refusal("s1", "r2", 5, "u2", c)])
+        rc, out = self.run_cli("trace", "--session", "s1", "--limit", "5")
+        self.assertNotIn(self.SHORT, out)
+        self.assertIn("'continue'", out)                     # naming it is the finding
+        rc, out = self.run_cli("trace", "--session", "s1", "--limit", "5", "--inline-chars", "60")
+        self.assertIn(self.SHORT, out)                        # asked for, it is shown
+
+    def test_session_reads_the_session_named_from_anywhere_and_never_another(self):
+        self.declined()
+        elsewhere = os.path.join(self.tmp, "elsewhere")
+        os.makedirs(elsewhere)
+        rc, out = self.run_from(elsewhere, "session", "--session", "s1")
+        self.assertIn("refusal events    1", out)
+        self.assertNotIn("clean so far", out)
+        rc, out = self.run_from(elsewhere, "session", "--live", env={"CLAUDE_CODE_SESSION_ID": "s1"})
+        self.assertTrue(out.startswith("session s1"), out)
+        rc, out = self.run_from(elsewhere, "session", "--session", "nope")
+        self.assertEqual(rc, 1)
+        self.assertIn("no transcript", out)
+
+    def test_a_category_report_holds_that_category_alone_and_counts_one_way(self):
+        c = self.cwd
+        cy = asst("s1", "rc", 4, c, stop="refusal")
+        cy["message"]["stop_details"]["category"] = "cyber"
+        cyr = refusal("s1", "rc", 5, "u3", c)
+        cyr["apiRefusalCategory"] = "cyber"
+        self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c),
+                        user("s1", "u2", REFUSED, 2, c), asst("s1", "rb", 3, c, stop="refusal"),
+                        refusal("s1", "rb", 3, "u2", c), user("s1", "u3", "next", 4, c), cy, cyr,
+                        user("s1", "u4", "again", 6, c),
+                        refusal("s1", "rf", 7, "u4", c, fallback="m-old")])   # rescued: no turn
+        rc, out = self.run_cli("report", "--category", "bio")
+        self.assertEqual(rc, 0)
+        self.assertIn("2 declines / 2 refused requests in 1 incident", out)
+        js = sorted(glob.glob(os.path.join(rd.REPORT_DIR, "fp-report-bio-*.json")))[-1]
+        with open(js) as fh:
+            rep = json.load(fh)
+        ids = [r["request_id"] for i in rep["incidents"] for r in i["requests"]]
+        self.assertEqual(sorted(ids), ["rb", "rf"])           # not the cyber one
+        self.assertEqual(rep["refused_requests"], len(ids))
+
+    def test_a_memory_file_with_a_line_of_blanks_is_scanned_at_once(self):
+        f = os.path.join(self.tmp, "MEMORY.md")
+        with open(f, "w") as fh:
+            fh.write("# notes\n" + " " * 50_000 + "\n- " + REFUSED + "\n")
+        t0 = time.perf_counter()
+        hits = rd.memory_leaks([f], {rd._sha12(REFUSED)})
+        self.assertLess(time.perf_counter() - t0, 0.5)
+        self.assertEqual([h[1] for h in hits], [3])          # found, by line, not printed

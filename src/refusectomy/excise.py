@@ -91,7 +91,15 @@ def _ids(values) -> set:
     return {v for v in values if isinstance(v, str) and v}
 
 
-def _is_notice(r: dict) -> bool:
+def _is_notice(r: dict, parents=None) -> bool:
+    """Claude Code's meta notice of a decline: an isMeta user message that goes back to the
+    model with the next request.
+
+    `parents` holds the records such a notice hangs off: Claude Code's informational line
+    about the decline ("<model>'s safeguards stopped the response above"), as every notice
+    on record does, or a removed decline record. It is matched by its parent as well as its
+    words, because a skill's body or a command's prompt is an isMeta message too, and one
+    that quotes the notice hangs off neither. None: by its words alone."""
     if r.get("type") != "user" or not r.get("isMeta"):
         return False
     # Claude Code's same-model retry after a safety stop ("continuing once with that noted")
@@ -102,12 +110,30 @@ def _is_notice(r: dict) -> bool:
     bl = _blocks(_msg(r).get("content"))
     return (len(bl) == 1 and bl[0].get("type") == "text"
             and cc.REFUSAL_NOTICE in str(bl[0].get("text", ""))
-            and len(str(bl[0].get("text", ""))) < NOTICE_MAX)
+            and len(str(bl[0].get("text", ""))) < NOTICE_MAX
+            and (parents is None or r.get("parentUuid") in parents))
+
+
+def _informational(r: dict) -> bool:
+    return r.get("type") == "system" and r.get("subtype") == "informational"
+
+
+_TASK_ID = re.compile(r"<task-id>([^<\s]{1,128})</task-id>")
+_STATUS = re.compile(r"<status>([^<\s]{1,32})</status>")
+
+
+class Declined(set):
+    """Request ids a session's subagents had declined. `agents` names those subagents, by
+    the id in their transcript's name (agent-<id>.jsonl), which is the task id their
+    completion notice carries."""
+    agents: frozenset = frozenset()
 
 
 def _is_agent_notice(r: dict, agent_rids) -> bool:
-    """A background agent's completion notice that carries one of its declines (by request
-    id) into the main conversation."""
+    """A background agent's completion notice that carries its decline into the main
+    conversation: a failed one, naming a declined request, and -- where the notice names its
+    task -- the notice of an agent that was declined. Another agent's report that merely
+    quotes a request id (a completed one, or one for some other task) is not this."""
     if not agent_rids or r.get("type") != "attachment":
         return False
     a = r.get("attachment")
@@ -117,8 +143,15 @@ def _is_agent_notice(r: dict, agent_rids) -> bool:
     if a.get("commandMode") != "task-notification" and origin.get("kind") != "task-notification":
         return False
     text = a.get("prompt")
-    return (isinstance(text, str) and len(text) < AGENT_NOTICE_MAX
-            and any(rid in text for rid in agent_rids))
+    if not (isinstance(text, str) and len(text) < AGENT_NOTICE_MAX
+            and any(rid in text for rid in agent_rids)):
+        return False
+    status = _STATUS.search(text)
+    if status is not None and status.group(1) != "failed":
+        return False
+    task = _TASK_ID.search(text)
+    agents = getattr(agent_rids, "agents", None)
+    return task is None or not agents or task.group(1) in agents
 
 
 def _is_own_notice(r: dict) -> bool:
@@ -146,10 +179,12 @@ def _is_own_notice(r: dict) -> bool:
     return isinstance(text, str) and text.startswith(OWN) and len(text) < OWN_NOTICE_MAX
 
 
-def agent_declines(path: str) -> set:
-    """Request ids this session's subagents had declined, read from their own transcripts."""
-    out: set = set()
+def agent_declines(path: str) -> Declined:
+    """Request ids this session's subagents had declined, read from their own transcripts,
+    and (as `.agents`) the subagents that had them."""
+    out, agents = Declined(), set()
     for f in cc._under(os.path.splitext(path)[0], "subagents", "*.jsonl"):
+        name = os.path.basename(f)
         try:
             with open(f, "rb") as fh:
                 for line in fh:
@@ -159,8 +194,11 @@ def agent_declines(path: str) -> set:
                     if isinstance(r, dict) and r.get("type") == "assistant" \
                             and _msg(r).get("stop_reason") == "refusal" and _rid(r):
                         out.add(_rid(r))
+                        if name.startswith("agent-") and name.endswith(".jsonl"):
+                            agents.add(name[len("agent-"):-len(".jsonl")])
         except OSError:
             continue
+    out.agents = frozenset(agents)
     return out
 
 
@@ -182,17 +220,25 @@ def plan(records: list[dict], agent_rids=frozenset()) -> tuple[set, dict, dict]:
     n = dict.fromkeys(COUNTS, 0)
     n["declined_requests"] = len(declined)
     calls: set = set()
+    parents: set = set()                # what a meta notice may hang off (see _is_notice)
     for i, r in enumerate(records):
         t, m = r.get("type"), _msg(r)
+        u = r.get("uuid") if isinstance(r.get("uuid"), str) else None
+        if _informational(r) and u:
+            parents.add(u)
         if t == "assistant" and (_rid(r) in declined or m.get("stop_reason") == "refusal"):
             drop.add(i)
             synthetic = (r.get("requestedModel") or m.get("model")) == "<synthetic>"
             n["notice_responses" if synthetic else "declined_records"] += 1
             calls |= _ids(b.get("id") for b in _blocks(m.get("content")) if b.get("type") == "tool_use")
+            if u:
+                parents.add(u)
         elif t == "system" and str(r.get("subtype", "")).startswith("model_refusal"):
             drop.add(i)
             n["refusal_records"] += 1
-        elif _is_notice(r):
+            if u:
+                parents.add(u)
+        elif _is_notice(r, parents):
             drop.add(i)
             n["meta_notices"] += 1
         elif _is_agent_notice(r, agent_rids):
@@ -261,6 +307,9 @@ def verify(source: list[dict], fork: list[dict], agent_rids=frozenset()) -> list
     src_ids = {r.get("uuid") for r in source if r.get("uuid")}
     drop, _strip, _n = plan(source, agent_rids)
     gone = {source[i].get("uuid") for i in drop}
+    dropped_notices = {source[i]["uuid"] for i in drop
+                       if _is_notice(source[i]) and isinstance(source[i].get("uuid"), str)}
+    fork_parents = {r.get("uuid") for r in fork if _informational(r)}
     for r in fork:
         p = r.get("parentUuid")
         if p and p not in ids and (p in gone or p in src_ids):
@@ -268,7 +317,8 @@ def verify(source: list[dict], fork: list[dict], agent_rids=frozenset()) -> list
         if r.get("type") == "assistant" and _msg(r).get("stop_reason") == "refusal":
             problems.append(f"declined response {r.get('uuid')} still present")
         if (r.get("type") == "system" and str(r.get("subtype", "")).startswith("model_refusal")) \
-                or _is_notice(r) or _is_agent_notice(r, agent_rids) or _is_own_notice(r):
+                or _is_notice(r, fork_parents) or r.get("uuid") in dropped_notices \
+                or _is_agent_notice(r, agent_rids) or _is_own_notice(r):
             problems.append(f"notice or refusal record {r.get('uuid')} still present")
     calls = {b.get("id") for r in fork if r.get("type") == "assistant"
              for b in _blocks(_msg(r).get("content")) if b.get("type") == "tool_use"}
@@ -405,6 +455,7 @@ def _stream(path: str, out, source_sid: str, new_sid: str, declined: set, agent_
     n["declined_requests"] = len(declined)
     gone: dict = {}                     # removed uuid -> its parentUuid
     seen: set = set()                   # every uuid read so far
+    parents: set = set()                # what a meta notice may hang off (see _is_notice)
     ahead: set = set()                  # parents kept records named before they appeared
     calls: set = set()
     problems: list = []
@@ -438,20 +489,27 @@ def _stream(path: str, out, source_sid: str, new_sid: str, declined: set, agent_
             if out is not None:
                 out.write(line)
             continue
-        if isinstance(r.get("uuid"), str):
-            seen.add(r["uuid"])
+        u = r.get("uuid") if isinstance(r.get("uuid"), str) else None
+        if u:
+            seen.add(u)
+            if _informational(r):
+                parents.add(u)
         t, m = r.get("type"), _msg(r)
         if t == "assistant" and (_rid(r) in declined or m.get("stop_reason") == "refusal"):
             synthetic = (r.get("requestedModel") or m.get("model")) == "<synthetic>"
             n["notice_responses" if synthetic else "declined_records"] += 1
             calls |= _ids(b.get("id") for b in _blocks(m.get("content")) if b.get("type") == "tool_use")
             remove(r)
+            if u:
+                parents.add(u)
             continue
         if t == "system" and str(r.get("subtype", "")).startswith("model_refusal"):
             n["refusal_records"] += 1
             remove(r)
+            if u:
+                parents.add(u)
             continue
-        if _is_notice(r):
+        if _is_notice(r, parents):
             n["meta_notices"] += 1
             remove(r)
             continue
@@ -624,6 +682,12 @@ def _lock(name: str, wait_s: float):
             os.remove(path)
 
 
+def busy(sid: str) -> bool:
+    """Whether a copy of this session is being written right now (its lock is held)."""
+    with _lock(f"excise-{sid}", 0) as held:
+        return not held
+
+
 def _sweep_tmp(d: str) -> None:
     """Temp files of copies killed mid-write -- ours by name, and only once they are old."""
     now = time.time()
@@ -639,24 +703,52 @@ def _sweep_tmp(d: str) -> None:
                     os.remove(p)
 
 
-def _current_copy(sid: str, digest: str, consumed: int, by_decline: bool = False) -> dict | None:
+def _current_copy(sid: str, digest: str, consumed: int, by_decline: bool = False,
+                  source: str | None = None) -> dict | None:
     """This session's newest copy, when nobody has resumed it and it was cut for the same
     declines -- and, unless `by_decline`, from the same length of source. Another copy would
     be the same transcript under a new id, and would retire the one already named.
 
     `by_decline` is for a copy nobody asked for at this moment (the watch): a copy the hook
-    just named stays the copy, even though the session has since gained a record or two."""
+    just named stays the copy while the session has gained only bookkeeping since -- the
+    hook's own records, say. Once a turn has been added to `source`, the copy lacks it, and
+    a new one is cut."""
     for e in reversed(ledger()):
         if e.get("source_session") != sid:
             continue
         try:
             same = (e.get("declined") == digest
-                    and (by_decline or e.get("source_bytes") == consumed)
+                    and (e.get("source_bytes") == consumed
+                         or by_decline and not _turn_since(source, e.get("source_bytes")))
                     and os.path.getsize(e.get("path") or "") == e.get("bytes"))
         except (OSError, TypeError):
             same = False
         return e if same else None
     return None
+
+
+def _turn_since(path: str | None, offset) -> bool:
+    """Whether the transcript at `path` holds part of a turn past byte `offset`: a message
+    or tool result (not a meta notice), or a response that was not declined."""
+    if path is None or not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        return True
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(offset)
+            for line in fh:
+                if b'"user"' not in line and b'"assistant"' not in line:
+                    continue
+                r = cc._loads(line)
+                if not isinstance(r, dict):
+                    continue
+                if r.get("type") == "user" and not r.get("isMeta"):
+                    return True
+                if r.get("type") == "assistant" and _msg(r).get("stop_reason") != "refusal" \
+                        and (r.get("requestedModel") or _msg(r).get("model")) != "<synthetic>":
+                    return True
+    except OSError:
+        return True
+    return False
 
 
 def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = False,
@@ -694,7 +786,7 @@ def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = Fa
         if not held:
             res.update(busy=True, problems=["another copy of this session is being written"])
             return res
-        prev = _current_copy(sid, digest, consumed, by_decline=(reuse == "decline"))
+        prev = _current_copy(sid, digest, consumed, by_decline=(reuse == "decline"), source=path)
         if prev:
             res.update({k: prev[k] for k in ("fork_session", "path", "removed", "declines", "bytes")
                         if k in prev}, written=True, reused=True)
@@ -710,6 +802,11 @@ def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = Fa
         try:
             with open(tmp, "wb", buffering=1 << 20) as fh:
                 n, problems = _stream(path, fh, sid, new_sid, declined, agent_rids, consumed)
+                if not problems:
+                    # Whole on disk before it is named: after a crash or a power cut, a copy
+                    # under its final name is never one cut short.
+                    fh.flush()
+                    os.fsync(fh.fileno())
             res.update(removed=n, problems=problems, declines=n["refusal_records"])
             if problems:
                 os.remove(tmp)
@@ -717,6 +814,7 @@ def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = Fa
             with contextlib.suppress(OSError):
                 os.chmod(tmp, os.stat(path).st_mode & 0o777)
             os.replace(tmp, res["path"])
+            _fsync_dir(d)
         except BaseException:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
@@ -731,9 +829,23 @@ def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = Fa
     return res
 
 
+def _fsync_dir(d: str) -> None:
+    """Make a rename in `d` durable (POSIX; elsewhere a no-op)."""
+    if os.name != "posix":
+        return
+    with contextlib.suppress(OSError):
+        fd = os.open(d, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
 def _retire_previous(source_sid: str, keep: str) -> list[str]:
     """Delete earlier clean copies of the same session -- only ones this tool wrote, and
-    only while nobody has resumed them (unchanged size); a resumed copy is a session now."""
+    only while nobody has resumed them; a resumed copy is a session now. Resumed means it
+    grew, or refusectomy's guard has seen it open: a copy opened but not yet written to is
+    the same size it was written at, and is someone's session all the same."""
     gone = []
     for e in ledger():
         if e.get("source_session") != source_sid or e.get("fork_session") == keep:
@@ -741,6 +853,8 @@ def _retire_previous(source_sid: str, keep: str) -> list[str]:
         p = e.get("path") or ""
         try:
             if os.path.getsize(p) != e.get("bytes"):
+                continue
+            if os.path.exists(cc._guard_path(e["fork_session"])):
                 continue
             with open(p, "rb") as fh:
                 first = cc._loads(fh.readline())
@@ -811,17 +925,16 @@ def main(argv: list[str] | None = None) -> int:
         print("refusectomy excise: another copy of this session is being written; try again shortly",
               file=sys.stderr)
         return 1
-    elif res.get("declined_again"):
-        print(f"refusectomy excise: no copy written: {DECLINED_AGAIN}", file=sys.stderr)
-        return 1
-    elif not (res["removed"]["declined_requests"] or res["removed"].get("agent_notices")) \
-            and not res.get("reused"):
-        print(f"session {sid}: no declines -- nothing to excise.")
     elif res["problems"]:
+        # Before "no declines": a copy stopped early (no disk space, a decline that may not
+        # be copied) has counted nothing, and must not read as a session with nothing in it.
         print("refusectomy excise: no copy written:", file=sys.stderr)
         for p in res["problems"][:10]:
             print("  " + p, file=sys.stderr)
         return 1
+    elif not (res["removed"]["declined_requests"] or res["removed"].get("agent_notices")) \
+            and not res.get("reused"):
+        print(f"session {sid}: no declines -- nothing to excise.")
     else:
         print(describe(res))
         if res.get("reused"):
