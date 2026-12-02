@@ -31,12 +31,16 @@ of the session. The copy gets a new session id, Claude Code's own `derived-from`
 record (via "fork"), and a parent chain re-linked around what was removed.
 `claude --resume <id>` (or /resume) opens it on your default model, which also releases a
 refusal-fallback latch.
+
+A copy is made once per decline, never of a copy that has declined too. Such a copy holds
+everything the session held except the debris, so its decline shows the debris was not the
+cause; another copy would only send the same material to the same classifier again. It
+says so instead, and points to a fresh start.
 """
 from __future__ import annotations
 
 import argparse
 import contextlib
-import glob
 import hashlib
 import json
 import os
@@ -145,7 +149,7 @@ def _is_own_notice(r: dict) -> bool:
 def agent_declines(path: str) -> set:
     """Request ids this session's subagents had declined, read from their own transcripts."""
     out: set = set()
-    for f in glob.glob(os.path.join(os.path.splitext(path)[0], "subagents", "*.jsonl")):
+    for f in cc._under(os.path.splitext(path)[0], "subagents", "*.jsonl"):
         try:
             with open(f, "rb") as fh:
                 for line in fh:
@@ -511,6 +515,23 @@ def ledger() -> list[dict]:
     return out
 
 
+def copy_entry(sid: str) -> dict | None:
+    """The ledger entry that wrote `sid`, when `sid` is a clean copy this tool made."""
+    for e in reversed(ledger()):
+        if e.get("fork_session") == sid:
+            return e
+    return None
+
+
+# A clean copy is what the session was, minus a decline's debris. When the copy declines
+# too, the debris was not the cause: the material was. Another copy would carry the same
+# material to the same classifier again, so none is made -- that would be retrying until
+# something is let through, which this tool does not do.
+DECLINED_AGAIN = ("this session is a clean copy, and it declined too, so the decline's debris "
+                  "was not the cause. Another copy would carry the same material: start fresh "
+                  "with /clear and bring only what the next step needs.")
+
+
 def _ledger_add(entry: dict) -> None:
     os.makedirs(os.path.dirname(ledger_path()), exist_ok=True)
     line = (json.dumps(entry) + "\n").encode()
@@ -658,6 +679,11 @@ def make_clean_copy(path: str, source_sid: str | None = None, dry_run: bool = Fa
            "project": cc.project_of(path), "removed": dict.fromkeys(COUNTS, 0), "declines": 0}
     if not declined and not agent_notice:
         return res                          # nothing of a decline's here to remove
+    if copy_entry(sid) is not None:
+        # Everything of the source's declines was removed from this copy, so whatever is
+        # here was declined after it was made.
+        res.update(declined_again=True, problems=[DECLINED_AGAIN])
+        return res
     if dry_run:
         n, problems = _stream(path, None, sid, new_sid, declined, agent_rids, consumed)
         res.update(removed=n, problems=problems, declines=n["refusal_records"])
@@ -784,6 +810,9 @@ def main(argv: list[str] | None = None) -> int:
     elif res.get("busy"):
         print("refusectomy excise: another copy of this session is being written; try again shortly",
               file=sys.stderr)
+        return 1
+    elif res.get("declined_again"):
+        print(f"refusectomy excise: no copy written: {DECLINED_AGAIN}", file=sys.stderr)
         return 1
     elif not (res["removed"]["declined_requests"] or res["removed"].get("agent_notices")) \
             and not res.get("reused"):

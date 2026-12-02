@@ -182,6 +182,15 @@ test('subagent-only declines name no /excise', async ($, on) => {
   expect(seen.status.at(-1)).toBe('1 subagent decline in this session')
 })
 
+test('a clean copy that declined too points to /clear, never to another copy', async ($, on) => {
+  const seen = world(on, () =>
+    said({ systemMessage: WARNING, refusectomy: { declines: 1, subagentDeclines: 0, copyDeclined: true } }),
+  )
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.status.at(-1)).toBe('1 decline in this copy · /clear to start fresh')
+  expect(seen.status.join(' ')).not.toContain('/excise')
+})
+
 test('an engine that fails or prints nonsense shows nothing and passes the event through', async ($, on) => {
   const outs: Out[] = [{ exitCode: 1, stdout: '' }, { exitCode: 0, stdout: 'not json' }, said({ systemMessage: 42 })]
   let out: Out = { exitCode: 1, stdout: '' }
@@ -245,13 +254,18 @@ test('/excise writes the copy, then asks to move the window to it', async ($, on
   expect(seen.toasts.at(-1)).toBe('the move was stopped (held by the test). Type /excise again to move to a clean copy.')
 })
 
-test('/excise with nothing to remove, busy, a failed copy, or no transcript says so and stays', async ($, on) => {
+test('/excise with nothing to remove, busy, a failed copy, no transcript, or a declined copy says so and stays', async ($, on) => {
   const clock = mock.clock(on)
   const cases: [object, string][] = [
     [{ written: false, problems: [] }, 'nothing to excise'],
     [{ busy: true, problems: ['another copy of this session is being written'] }, 'being written now'],
     [{ written: false, problems: ['not enough free disk space for a copy'] }, 'not enough free disk space'],
     [{ error: 'no such session transcript' }, 'no such session transcript'],
+    // A clean copy that declined too: the engine makes no copy of it, and says why.
+    [
+      { written: false, declined_again: true, problems: ['this session is a clean copy, and it declined too ... start fresh with /clear'] },
+      'start fresh with /clear',
+    ],
   ]
   let out: object = {}
   const seen = world(on, () => said(out))

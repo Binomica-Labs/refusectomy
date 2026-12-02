@@ -30,6 +30,19 @@ jobs:
         with:
           python-version: '3.12'
 
+      - name: The tag names the version being published
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python - <<'EOF'
+          import os, sys
+          sys.path.insert(0, "src")
+          import refusectomy
+          tag = os.environ["TAG"]
+          if tag != "v" + refusectomy.__version__:
+              sys.exit(f"tag {tag} does not name the package version {refusectomy.__version__}")
+          EOF
+
       - name: Run the suite before anything is published
         run: python -m unittest discover -s tests -t .
 

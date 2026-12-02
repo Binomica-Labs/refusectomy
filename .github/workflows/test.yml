@@ -5,11 +5,15 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 # Cancel an in-flight run on the same ref so a rapid push does not queue duplicates.
 concurrency:
   group: tests-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
+
+permissions:
+  contents: read
 
 jobs:
   test:
@@ -18,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python: ['3.9', '3.10', '3.12', '3.13']
+        python: ['3.9', '3.10', '3.11', '3.12', '3.13', '3.14']
     steps:
       - uses: actions/checkout@v7
 
@@ -39,3 +43,17 @@ jobs:
           python -m pip install dist/*.whl
           refusectomy --version
           refusectomy agents
+
+  macos-system-python:
+    # The plugin runs the engine with whatever `python3` is on PATH, and on a Mac without
+    # Homebrew that is the one Apple's developer tools ship (3.9). Test that interpreter
+    # itself, not a build of the same version.
+    name: unittest (macOS, Apple's python3)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Run the suite with /usr/bin/python3
+        run: |
+          /usr/bin/python3 --version
+          /usr/bin/python3 -m unittest discover -s tests -t . -v

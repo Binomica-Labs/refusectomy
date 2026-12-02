@@ -19,7 +19,9 @@ import type { EngineInterface, Register } from 'claude-code'
 
 type Ran = { exitCode: number; stdout: string }
 
-type Counts = { declines?: number; subagentDeclines?: number }
+// copyDeclined: this session is a clean copy /excise wrote, and it declined too. The debris
+// was not the cause, so no further copy is offered: the engine says to start fresh.
+type Counts = { declines?: number; subagentDeclines?: number; copyDeclined?: boolean }
 
 type GuardSaid = {
   systemMessage?: unknown
@@ -136,13 +138,15 @@ function parsed(ran: Ran | undefined): GuardSaid | undefined {
 function showCounts($: EngineInterface, counts: Counts, offer: boolean): void {
   const declines = counts.declines ?? 0
   const subagent = counts.subagentDeclines ?? 0
-  $.ui.status(
-    declines > 0
-      ? `${plural(declines, 'decline')} in this session${offer ? ' · /excise for a clean copy' : ''}`
-      : subagent > 0
-        ? `${plural(subagent, 'subagent decline')} in this session`
-        : undefined,
-  )
+  let text: string | undefined
+  if (declines > 0 && counts.copyDeclined === true) {
+    text = `${plural(declines, 'decline')} in this copy · /clear to start fresh`
+  } else if (declines > 0) {
+    text = `${plural(declines, 'decline')} in this session${offer ? ' · /excise for a clean copy' : ''}`
+  } else if (subagent > 0) {
+    text = `${plural(subagent, 'subagent decline')} in this session`
+  }
+  $.ui.status(text)
 }
 
 async function guard($: EngineInterface, e: HookPayload): Promise<void> {

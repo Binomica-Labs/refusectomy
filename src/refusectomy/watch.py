@@ -271,8 +271,8 @@ class Watcher:
         for a in advice:
             self.out(f"{'':10}{a}")
         if self.notify and sig.get("kind") in DECLINE:
-            from refusectomy.proxy import notify
-            notify("refusectomy", f"{sig.get('agent')}: {sig.get('kind')} "
+            from refusectomy import desktop
+            desktop.notify("refusectomy", f"{sig.get('agent')}: {sig.get('kind')} "
                                   f"{sig.get('category') or sig.get('reason') or ''}".strip())
 
 

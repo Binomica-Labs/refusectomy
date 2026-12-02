@@ -19,7 +19,8 @@ By Sebastian S. Cocioba, Binomica Labs.
 > - It never rewrites, hides or rephrases what you asked, never resends a declined request, and
 >   sends no requests of its own.
 > - `/excise` removes only Claude Code's records of a decline. Everything you asked stays, so if
->   your content is what the classifier flags, the clean copy is declined again.
+>   your content is what the classifier flags, the clean copy is declined again, and a copy
+>   that is declined again is never copied.
 > - If Anthropic's [Usage Policy](https://www.anthropic.com/legal/aup) prohibits what you asked,
 >   this tool won't help and isn't meant to.
 > - Report declines you believe are mistaken to Anthropic: `refusectomy report` bundles the
@@ -54,8 +55,9 @@ refusectomy: 1 decline in this session · /excise for a clean copy
 Type `/excise` to continue in a clean copy of the session: your messages and work, without the
 decline's debris. The window switches to the copy by itself.
 
-If the copy declines too, the debris wasn't the cause. Start fresh with `/clear` and bring only
-what the next step needs.
+If the copy declines too, the debris wasn't the cause, and the plugin says so: it points you
+to `/clear` instead of offering another copy, and `/excise` won't copy that session again.
+Start fresh and bring only what the next step needs.
 
 ## What the plugin does
 

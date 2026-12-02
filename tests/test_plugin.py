@@ -18,8 +18,8 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "src"))
 import refusectomy  # noqa: E402
 import refusectomy.claude_code as rd  # noqa: E402
-from refusectomy import excise, proxy  # noqa: E402
-from tests.test_claude_code import REFUSED, asst, user  # noqa: E402
+from refusectomy import desktop, excise  # noqa: E402
+from tests.test_claude_code import REFUSED, asst, refusal, user  # noqa: E402
 from tests.test_hardening import Compact, R, compact  # noqa: E402
 
 MOD = ("--surface", "mod")
@@ -38,11 +38,11 @@ class Surface(Compact):
 
     def setUp(self):
         super().setUp()
-        self.sent, self.real = [], proxy.notify
-        proxy.notify = lambda title, line, wait_s=0: self.sent.append(line)
+        self.sent, self.real = [], desktop.notify
+        desktop.notify = lambda title, line, wait_s=0: self.sent.append(line)
 
     def tearDown(self):
-        proxy.notify = self.real
+        desktop.notify = self.real
         super().tearDown()
 
     def test_a_turn_a_refusal_ended_is_shown_by_the_plugin_at_once(self):
@@ -371,3 +371,101 @@ class Manifest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeclinedAgain(Compact):
+    """A clean copy that declines too: the debris was not the cause, so nothing offers or
+    makes another copy of it, and the advice is to start fresh."""
+
+    def setUp(self):
+        super().setUp()
+        self.sent, self.real = [], desktop.notify
+        desktop.notify = lambda title, line, wait_s=0: self.sent.append(line)
+        self.source = self.declined()
+        res = excise.make_clean_copy(self.source, "s1")
+        self.assertTrue(res["written"], res["problems"])
+        self.copy, self.copy_path = res["fork_session"], res["path"]
+
+    def tearDown(self):
+        desktop.notify = self.real
+        super().tearDown()
+
+    def decline_in_copy(self):
+        c, sid = self.cwd, self.copy
+        with open(self.copy_path, "a", encoding="utf-8") as fh:
+            for r in [user(sid, "u9", "continue", 20, c), asst(sid, "r9", 21, c, stop="refusal"),
+                      refusal(sid, "r9", 22, "u9", c)]:
+                fh.write(compact(r) + "\n")
+
+    def guard(self, *flags, **payload):
+        rc, out = self.run_cli("guard", *flags, stdin=json.dumps(
+            {"session_id": self.copy, "transcript_path": self.copy_path, "cwd": self.cwd, **payload}))
+        self.assertEqual(rc, 0)
+        return json.loads(out) if out.strip() else None
+
+    def test_an_untouched_copy_is_just_a_session(self):
+        self.assertEqual(self.guard(*MOD),
+                         {"refusectomy": {"session": self.copy, "declines": 0, "subagentDeclines": 0}})
+        res = excise.make_clean_copy(self.copy_path, self.copy)
+        self.assertFalse(res["written"])
+        self.assertNotIn("declined_again", res)            # nothing to excise, not "again"
+
+    def test_the_plugin_says_start_fresh_and_offers_no_copy(self):
+        self.decline_in_copy()
+        out = self.guard(*MOD)
+        msg = out["systemMessage"]
+        self.assertIn("clean copy, and it declined too", msg)
+        self.assertIn("/clear", msg)
+        self.assertNotIn("/excise", msg)
+        self.assertEqual(out["refusectomy"], {"session": self.copy, "declines": 1,
+                                              "subagentDeclines": 0, "copyDeclined": True})
+        resumed = self.guard(*MOD, hook_event_name="SessionStart", source="resume")
+        self.assertIn("already carries", resumed["systemMessage"])
+        self.assertIn("/clear", resumed["systemMessage"])
+        self.assertNotIn("/excise", resumed["systemMessage"])
+        self.assertTrue(resumed["refusectomy"]["copyDeclined"])
+
+    def test_excise_makes_no_copy_of_it_anywhere(self):
+        self.decline_in_copy()
+        before = sorted(os.listdir(os.path.dirname(self.copy_path)))
+        res = excise.make_clean_copy(self.copy_path, self.copy)
+        self.assertFalse(res["written"])
+        self.assertTrue(res["declined_again"])
+        self.assertEqual(res["problems"], [excise.DECLINED_AGAIN])
+        self.assertTrue(excise.make_clean_copy(self.copy_path, self.copy, dry_run=True)["declined_again"])
+        # The command line says why, and so does the JSON the plugin's /excise reads.
+        err, out = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            rc = excise.main(["--session", self.copy, "--cwd", self.cwd])
+        self.assertEqual(rc, 1)
+        self.assertIn("/clear", err.getvalue())
+        self.assertNotIn("nothing to excise", out.getvalue())
+        with contextlib.redirect_stdout(out := io.StringIO()):
+            excise.main(["--session", self.copy, "--cwd", self.cwd, "--json"])
+        self.assertTrue(json.loads(out.getvalue())["declined_again"])
+        # ... nor does the watch, or a settings hook with --excise.
+        from refusectomy import watch
+        w = watch.Watcher([], quiet_s=0, excise=True, out=lambda s: None)
+        w.pending[self.copy_path] = self.copy
+        w._excise_pending()
+        msg = self.guard("--excise")["systemMessage"]
+        self.assertIn("declined too", msg)
+        self.assertNotIn("/resume", msg)
+        self.assertEqual(sorted(os.listdir(os.path.dirname(self.copy_path))), before)
+        self.assertEqual(len(excise.ledger()), 1)
+
+    def test_a_turn_it_ended_says_so_in_the_notification_and_copies_nothing(self):
+        self.decline_in_copy()
+        self.assertIsNone(self.guard("--excise", hook_event_name="StopFailure"))
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("clean copy that declined too", self.sent[0])
+        self.assertEqual(len(excise.ledger()), 1)
+
+    def test_the_session_it_was_copied_from_is_unaffected(self):
+        self.decline_in_copy()
+        out = self.guard(*MOD)
+        self.assertTrue(out["refusectomy"]["copyDeclined"])
+        rc, src = self.run_cli("guard", *MOD, stdin=json.dumps(
+            {"session_id": "s1", "transcript_path": self.source, "cwd": self.cwd}))
+        self.assertIn("/excise", json.loads(src)["systemMessage"])
+        self.assertNotIn("copyDeclined", json.loads(src)["refusectomy"])

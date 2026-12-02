@@ -5,8 +5,10 @@ Each test pins one property or one fixed bug, on synthetic fixtures written the 
 Code writes them -- compact JSON, one record per line -- because the fast paths depend on
 that layout. The spaced fixtures elsewhere exercise the slow path every other layout takes.
 """
+import contextlib
 import http.client
 import http.server
+import io
 import json
 import os
 import re
@@ -22,7 +24,7 @@ import unittest
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"))
 import refusectomy.claude_code as rd  # noqa: E402
-from refusectomy import agents, excise, providers, proxy, watch  # noqa: E402
+from refusectomy import agents, desktop, excise, providers, proxy, watch  # noqa: E402
 from tests.test_claude_code import Base, user, asst, refusal, REFUSED, ts  # noqa: E402
 from tests.test_providers import read  # noqa: E402
 
@@ -208,8 +210,8 @@ class Hook(Compact):
 
     def test_a_turn_a_refusal_ended_notifies_and_owes_the_warning(self):
         path = self.declined()
-        sent, real = [], proxy.notify
-        proxy.notify = lambda title, line, wait_s=0: sent.append(line)
+        sent, real = [], desktop.notify
+        desktop.notify = lambda title, line, wait_s=0: sent.append(line)
         try:
             self.assertIsNone(self.hook(path, hook_event_name="StopFailure", error="invalid_request"))
             self.assertEqual(len(sent), 1)
@@ -220,21 +222,21 @@ class Hook(Compact):
             self.assertIn("1st decline", self.hook(path))     # the next Stop delivers it in-app
             self.assertIsNone(self.hook(path))               # once
         finally:
-            proxy.notify = real
+            desktop.notify = real
 
     def test_a_turn_ending_decline_notifies_before_any_copy_is_attempted(self):
         path = self.declined()
-        order, real_n, real_c = [], proxy.notify, excise.make_clean_copy
+        order, real_n, real_c = [], desktop.notify, excise.make_clean_copy
 
         def copy(*a, **kw):
             order.append("copy")
             return real_c(*a, **kw)
-        proxy.notify = lambda title, line, wait_s=0: order.append("notify: " + line)
+        desktop.notify = lambda title, line, wait_s=0: order.append("notify: " + line)
         excise.make_clean_copy = copy
         try:
             self.assertIsNone(self.hook(path, "s1", "--excise", hook_event_name="StopFailure"))
         finally:
-            proxy.notify, excise.make_clean_copy = real_n, real_c
+            desktop.notify, excise.make_clean_copy = real_n, real_c
         self.assertEqual([o.split(":")[0] for o in order], ["notify", "copy", "notify"])
         self.assertIn("/resume", order[2])
         self.assertIs(self.state().get("owed"), True)
@@ -246,15 +248,15 @@ class Hook(Compact):
         with open(rd._guard_path("s1"), "w") as fh:
             json.dump(dict(st, owed="excising"), fh)              # a copy outlived the hook
         self.put("s1", [asst("s1", "r9", 9, self.cwd, stop="refusal")], mode="a")
-        calls, real_n, real_c = [], proxy.notify, excise.make_clean_copy
-        proxy.notify = lambda title, line, wait_s=0: None
+        calls, real_n, real_c = [], desktop.notify, excise.make_clean_copy
+        desktop.notify = lambda title, line, wait_s=0: None
         excise.make_clean_copy = lambda *a, **kw: calls.append(1) or {}
         try:
             self.hook(path, "s1", "--excise", hook_event_name="StopFailure")
             self.assertEqual(self.state().get("owed"), "excising")
             msg = self.hook(path, "s1", "--excise")
         finally:
-            proxy.notify, excise.make_clean_copy = real_n, real_c
+            desktop.notify, excise.make_clean_copy = real_n, real_c
         self.assertEqual(calls, [])
         self.assertIn("outlasted the hook", msg)
 
@@ -272,12 +274,12 @@ class Hook(Compact):
         os.makedirs(rd.REPORT_DIR, exist_ok=True)
         with open(os.path.join(rd.REPORT_DIR, "config.json"), "w") as fh:
             json.dump({"notify": False}, fh)
-        sent, real = [], proxy.notify
-        proxy.notify = lambda title, line, wait_s=0: sent.append(line)
+        sent, real = [], desktop.notify
+        desktop.notify = lambda title, line, wait_s=0: sent.append(line)
         try:
             self.hook(path, hook_event_name="StopFailure", error="invalid_request")
         finally:
-            proxy.notify = real
+            desktop.notify = real
         self.assertEqual(sent, [])
         self.assertIs(self.state().get("owed"), True)
 
@@ -729,3 +731,97 @@ class Framing(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------------------------------------------------------- notifications
+
+class Desktop(unittest.TestCase):
+    def notified(self, platform, have):
+        seen = []
+
+        class Popen:
+            def __init__(self, argv, **kw):
+                seen.append(argv)
+
+            def wait(self, timeout=None):
+                return 0
+        saved = (desktop.shutil.which, desktop.subprocess.Popen, desktop.sys.platform)
+        desktop.shutil.which = lambda name: f"/bin/{name}" if name in have else None
+        desktop.subprocess.Popen, desktop.sys.platform = Popen, platform
+        try:
+            desktop.notify("refusectomy", 'A decline ended the turn in ~/Résumé "x" \\ y.', wait_s=1)
+        finally:
+            desktop.shutil.which, desktop.subprocess.Popen, desktop.sys.platform = saved
+        return seen
+
+    def test_macos_gets_the_text_as_an_argument_never_as_script(self):
+        (argv,) = self.notified("darwin", {"osascript"})
+        self.assertEqual(argv[0], "osascript")
+        # The text arrives whole as an argument: no AppleScript quoting to get wrong.
+        self.assertEqual(argv[-2:], ['A decline ended the turn in ~/Résumé "x" \\ y.', "refusectomy"])
+        self.assertFalse(any("Résumé" in a or "\\u00e9" in a for a in argv[:-2]))
+
+    def test_linux_uses_notify_send_and_nothing_else_says_nothing(self):
+        self.assertEqual(self.notified("linux", {"notify-send"})[0][:2], ["notify-send", "refusectomy"])
+        self.assertEqual(self.notified("win32", set()), [])
+
+    def test_a_failing_notifier_never_raises(self):
+        saved = desktop.shutil.which
+        desktop.shutil.which = lambda name: (_ for _ in ()).throw(OSError("boom"))
+        try:
+            desktop.notify("t", "l")
+        finally:
+            desktop.shutil.which = saved
+
+
+# ---------------------------------------------------------------- arguments
+
+class Arguments(Compact):
+    def test_a_session_id_names_one_file_and_never_a_pattern_or_a_path(self):
+        path = self.declined()
+        self.assertEqual(rd.session_transcript("s1"), path)
+        for bad in ("*", "s?", "[s]1", "../-proj/s1", "/abs", "C:s1", "", ".", "..", None):
+            self.assertIsNone(rd.session_transcript(bad), bad)
+        # excise, which writes beside what the id names, says no such session.
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            rc = excise.main(["--session", "*", "--cwd", self.cwd, "--json"])
+        self.assertEqual((rc, json.loads(out.getvalue())["error"]), (2, "no such session transcript"))
+
+    def test_a_config_dir_with_glob_characters_still_finds_everything(self):
+        root = os.path.join(self.tmp, "cfg [x]", "projects")
+        rd.TRANSCRIPT_ROOT = root
+        c = self.cwd
+        path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)])
+        self.subagent("s1", "ag", [asst("s1", "k1", 2, c, stop="refusal")])
+        self.assertTrue(path.startswith(root))
+        self.assertEqual(len(rd.transcript_files()), 2)
+        self.assertEqual(rd.session_transcript("s1", cwd="/elsewhere"), path)  # by search
+        self.assertIn("subagent", self.guard("s1"))
+        self.assertEqual(excise.agent_declines(path), {"k1"})
+
+    def test_cwd_before_excise_is_used_and_elsewhere_is_an_error(self):
+        from refusectomy import cli
+        seen, real = [], excise.main
+        excise.main = lambda argv: seen.append(argv) or 0
+        try:
+            cli.main(["--cwd", "/p", "excise", "--json"])
+            cli.main(["--cwd=/p", "excise"])
+            cli.main(["--cwd", "/p", "excise", "--cwd", "/q"])          # its own wins
+        finally:
+            excise.main = real
+        self.assertEqual(seen, [["--cwd", "/p", "--json"], ["--cwd", "/p"], ["--cwd", "/q"]])
+        for cmd in ("watch", "proxy", "agents"):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(cli.main(["--cwd", "/p", cmd]), 2)
+            self.assertIn("--cwd", err.getvalue())
+
+
+class Ordering(unittest.TestCase):
+    def test_a_timestamp_without_milliseconds_still_orders_by_time(self):
+        # As strings, "...05.500Z" sorts before "...05Z" ('.' < 'Z'), though it is later.
+        early = rd.Turn(session="s", ts="2026-01-01T00:00:05Z", stop_reason="refusal")
+        late = rd.Turn(session="s", ts="2026-01-01T00:00:05.500Z", stop_reason="end_turn")
+        # The later turn follows a decline, so it is not an independent observation.
+        self.assertEqual(rd._independent([late, early]), [early])

@@ -16,6 +16,11 @@ to break; and a refusal that ends a turn is no longer missed.
   status line straight away, with `/excise` beside it.
 - `/excise` writes a clean copy of the session and moves the window to it. No session id has
   to be copied into `/resume`; if the window can't move just then, `/excise` again does it.
+- A clean copy that declines too is never copied. Everything but the debris is still in it,
+  so its decline shows the debris wasn't the cause, and another copy would only send the same
+  material again. The warning and the status line say to start fresh with `/clear`, and
+  `/excise` there (like `refusectomy excise`, `watch --excise` and the hook's `--excise`)
+  says why and makes no copy. The session it was copied from is unaffected.
 - Clean copies leave out refusectomy's own lines (its warnings, and an earlier `/excise` with
   its answer), so a copy no longer opens on a warning that it still carries the decline. They
   are display records the model never reads.

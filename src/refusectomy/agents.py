@@ -115,9 +115,9 @@ def _proxy(rec: dict, path: str) -> list:
 def registry(home: str | None = None) -> list[Agent]:
     from refusectomy.claude_code import TRANSCRIPT_ROOT
     from refusectomy.proxy import signals_path
-    h = home or os.path.expanduser("~")
+    h = glob.escape(home or os.path.expanduser("~"))
     return [
-        Agent("claude-code", os.path.join(TRANSCRIPT_ROOT, "**", "*.jsonl"),
+        Agent("claude-code", os.path.join(glob.escape(TRANSCRIPT_ROOT), "**", "*.jsonl"),
               "refusals, classifier category, model fallback, refused message (digest)",
               "watch; hook claude-code; forensics (profile, report, ...)", _claude, True,
               (b"refusal",)),                # stop_reason "refusal" and subtype model_refusal_*
@@ -130,7 +130,7 @@ def registry(home: str | None = None) -> list[Agent]:
               "error steps; safety blocks only when logged as errors",
               "watch (errors only); its model traffic is not proxiable", _antigravity, False,
               (b"ERROR_MESSAGE",)),
-        Agent("proxy", signals_path(),
+        Agent("proxy", glob.escape(signals_path()),
               "every response's stop reason, from any agent pointed at the proxy",
               "proxy, then watch", _proxy, True),
     ]

@@ -99,12 +99,18 @@ def slug_for(path: str) -> str:
     return n if len(n) <= 200 else f"{n[:200]}-{_base36(abs(_js_hash(path)))}"
 
 
+def _under(base: str, *pattern: str) -> list[str]:
+    """glob() beneath a literal directory. A config dir, a home or a transcript's path can
+    hold [, * or ?, which glob would read as wildcards: matching nothing, or the wrong file."""
+    return glob.glob(os.path.join(glob.escape(base), *pattern), recursive=True)
+
+
 def project_dirs(cwd_filter: str | None = None) -> list[str]:
     if cwd_filter:
         d = os.path.join(TRANSCRIPT_ROOT, slug_for(os.path.abspath(cwd_filter)))
         return [d] if os.path.isdir(d) else []
     return sorted(
-        p for p in glob.glob(os.path.join(TRANSCRIPT_ROOT, "*")) if os.path.isdir(p)
+        p for p in _under(TRANSCRIPT_ROOT, "*") if os.path.isdir(p)
     )
 
 
@@ -112,7 +118,7 @@ def transcript_files(cwd_filter: str | None = None) -> list[str]:
     """All transcripts under each project dir, including nested subagents/*.jsonl."""
     out: list[str] = []
     for d in project_dirs(cwd_filter):
-        out.extend(sorted(glob.glob(os.path.join(d, "**", "*.jsonl"), recursive=True)))
+        out.extend(sorted(_under(d, "**", "*.jsonl")))
     return sorted(set(out))
 
 
@@ -659,15 +665,24 @@ def session_transcript(session_id: str, cwd: str | None = None) -> str | None:
     single stat rather than a glob over every project. Only an unknown cwd falls back
     to searching, and even then it matches on the file name, not on file contents.
     """
-    if not session_id:
+    if not _plain_id(session_id):
         return None
     if cwd:
         p = os.path.join(TRANSCRIPT_ROOT, slug_for(os.path.abspath(cwd)),
                          f"{session_id}.jsonl")
         if os.path.exists(p):
             return p
-    hits = glob.glob(os.path.join(TRANSCRIPT_ROOT, "*", f"{session_id}.jsonl"))
+    hits = sorted(_under(TRANSCRIPT_ROOT, "*", glob.escape(session_id) + ".jsonl"))
     return hits[0] if hits else None
+
+
+def _plain_id(session_id) -> bool:
+    """A session id that can only name a file in a project dir: no separator, no '..'. Ids
+    come from hook payloads and the command line, and `excise` writes a copy beside whatever
+    one names: '../x' must name nothing, and '*' only a file called that (glob-escaped)."""
+    return (isinstance(session_id, str) and session_id not in ("", ".", "..")
+            and not any(c in session_id for c in ("/", "\\", ":", "\0"))
+            and not (os.altsep and os.altsep in session_id))
 
 
 def newest_session(cwd: str) -> tuple[str | None, str | None]:
@@ -990,7 +1005,7 @@ def cmd_scan(args):
     events, turns, files = load_events(args.cwd)
     if args.category:
         events = [e for e in events if e.category == args.category]
-    events = sorted(events, key=lambda e: e.ts, reverse=True)
+    events = sorted(events, key=lambda e: _ts(e.ts), reverse=True)
     print(f"{len(events)} refusal events across {len(files)} transcripts\n")
     hdr = (f"{'when (UTC)':20} {'cat':5} {'model':18} {'fb':3} {'ctx':>6} {'think':>6} "
            f"{'antecedent':22} {'project':20}")
@@ -1055,7 +1070,7 @@ def _independent(answered):
         by_sess[t.thread or t.session].append(t)
     keep = []
     for v in by_sess.values():
-        v.sort(key=lambda t: t.ts)
+        v.sort(key=lambda t: _ts(t.ts))
         prev_ref = False
         for t in v:
             if not prev_ref:
@@ -1233,7 +1248,7 @@ def memory_files(cwds) -> list[str]:
             if parent == d:
                 break
             d = parent
-    out.update(glob.glob(os.path.join(TRANSCRIPT_ROOT, "*", "memory", "*.md")))
+    out.update(_under(TRANSCRIPT_ROOT, "*", "memory", "*.md"))
     return sorted(p for p in out if os.path.isfile(p))
 
 
@@ -1464,7 +1479,7 @@ def _print_confounds(answered, rates, ctx_bucket, events=()) -> dict:
 
         def _bands(sessions):
             rows = [t for s in sessions for t in _independent(sorted(
-                by_sess_all[s], key=lambda t: t.ts))]
+                by_sess_all[s], key=lambda t: _ts(t.ts)))]
             agg = collections.defaultdict(lambda: [0, 0])
             for t in rows:
                 agg[ctx_bucket(t)][1] += 1
@@ -1879,7 +1894,7 @@ def cmd_session(args):
         return 1
     events, turnmap, files = load_events(cwd, sessions={sid})
     turns = [t for t in turnmap.values() if not t.synthetic and t.stop_reason is not None]
-    ref_turns = sorted((t for t in turns if t.stop_reason == "refusal"), key=lambda t: t.ts)
+    ref_turns = sorted((t for t in turns if t.stop_reason == "refusal"), key=lambda t: _ts(t.ts))
     # The authoritative system warning can lag behind, or be absent, for a decline that
     # just happened — so never rely on it alone when watching a live session.
     ev_rids = {e.request_id for e in events if e.request_id}
@@ -1901,7 +1916,7 @@ def cmd_session(args):
     if not events and not ref_turns:
         print("\n  clean so far — no refusal recorded in this session.")
         if turns:
-            last = max(turns, key=lambda t: t.ts)
+            last = max(turns, key=lambda t: _ts(t.ts))
             print(f"  last request      {last.ts[:19]}Z  {last.model} "
                   f"effort={last.effort or '-'}  ctx={fmt_tok(last.context_tokens)}  "
                   f"stop={last.stop_reason}")
@@ -2393,12 +2408,17 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
                   fallback: tuple[str, str] | None = None, subagent_refusals: int = 0,
                   clean_copy: str | None = None, new_subagent: int = 0,
                   subagent_models: tuple = (), excise_note: str | None = None,
-                  excise_command: str | None = None, plugin: bool = False) -> str:
+                  excise_command: str | None = None, plugin: bool = False,
+                  copy_declined: bool = False) -> str:
     """The warning text. Every statistic is read from profile.json or omitted.
 
     Same rule as the playbooks: this must degrade to naming the condition rather than
     inventing a number for it, so a stale or missing profile costs you the figures and
     not the warning.
+
+    `copy_declined`: this session is a clean copy, and it declined too. Then the advice is
+    to start fresh, and no further copy is offered or named: the debris is gone, so what
+    declined is the material, and a copy would only send it again.
     """
     p = prof or {}
     cat = f" ({'/'.join(sorted(set(c for c in cats if c)))})" if any(cats) else ""
@@ -2442,7 +2462,11 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
                  f"{po:.1f}% baseline ({pr/po:.0f}x).")
     runs = p.get("runs") or {}
     longest = max((int(k) for k in runs), default=0)
-    if resumed:
+    again = copy_declined and not sub_only
+    if again:
+        L.append("  This is a clean copy, and it declined too, so the decline's debris was not")
+        L.append("  the cause. Start fresh with /clear and bring only what the next step needs.")
+    elif resumed:
         L.append("  You are resuming a context that has already been declined in, which is")
         L.append("  the same move as rephrasing in place. Start a new session and carry only")
         L.append("  the excerpt the next question needs.")
@@ -2460,7 +2484,9 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
     if fallback and all(fallback) and fallback[0] != fallback[1]:
         L.append(f"  Claude Code moved this session from {fallback[0]} to {fallback[1]} after")
         L.append("  the decline (refusal fallback) and keeps it there until /clear or /model.")
-    if clean_copy:
+    if again:
+        pass                    # nothing more to copy: see above
+    elif clean_copy:
         L.append(f"  Clean copy, without the decline's debris: /resume {clean_copy}")
         L.append(f"  (or: claude --resume {clean_copy}) -- your messages and work are all in it.")
     elif excise_note:
@@ -2857,7 +2883,7 @@ def cmd_guard(args):
 
     # Subagent transcripts sit beside the session's, under the PARENT's sessionId, and
     # never get a warning record of their own: read them or their declines are invisible.
-    subs = sorted(glob.glob(os.path.join(os.path.splitext(path)[0], "subagents", "*.jsonl")))
+    subs = sorted(_under(os.path.splitext(path)[0], "subagents", "*.jsonl"))
     files = [path] + subs
     st = _guard_load(sid)
     agg, offsets, keys_ok = _guard_resume(st, files)
@@ -2923,7 +2949,17 @@ def cmd_guard(args):
         new_sub = max(0, n_sub - seen_sub)
         main_rose = n_ev > seen_ev or (n_ref - n_sub) > (seen_ref - seen_sub)
     # What the plugin keeps on its status line, after every run, warning or not.
-    info = {"session": sid, "declines": n_ev or max(0, n_ref - n_sub), "subagentDeclines": n_sub}
+    declines = n_ev or max(0, n_ref - n_sub)
+    info = {"session": sid, "declines": declines, "subagentDeclines": n_sub}
+    # A clean copy this tool wrote that has declined too: no copy of it is offered or made,
+    # and the advice is to start fresh. Asked only of a session with declines of its own, so
+    # a clean session never reads the ledger.
+    again = False
+    if declines:
+        from refusectomy import excise
+        again = excise.copy_entry(sid) is not None
+        if again:
+            info["copyDeclined"] = True
     if mod and getattr(args, "peek", False):
         # The plugin, loaded mid-session (installed or reloaded): the count for its status
         # line and nothing else -- no warning, and nothing stored, so the next turn's check
@@ -2949,8 +2985,11 @@ def cmd_guard(args):
     latched = (fbe[0][3], now) if fbe else None
     cats = [r[3] for r in ref.values()] + [r[1] for r in agg["evs"].values()]
     from refusectomy import excise
-    want_copy = not mod and excise.enabled(getattr(args, "excise", False))
-    too_big = want_copy and os.path.getsize(path) > EXCISE_IN_HOOK_MAX
+    want_copy = not mod and not again and excise.enabled(getattr(args, "excise", False))
+    try:
+        too_big = want_copy and os.path.getsize(path) > EXCISE_IN_HOOK_MAX
+    except OSError:                      # gone since it was read: nothing to copy now
+        want_copy = too_big = False
 
     def ended_notice() -> str:
         """The desktop notification's text for a turn a refusal ended."""
@@ -2964,6 +3003,8 @@ def cmd_guard(args):
         lines = [f"{what} ended the turn in {where}" + (f" ({cat})" if cat else "") + "."]
         if latched and all(latched) and latched[0] != latched[1]:
             lines.append(f"Claude Code moved the session to {latched[1]} until /clear or /model.")
+        if again:
+            lines.append("It is a clean copy that declined too: start fresh with /clear.")
         return "\n".join(lines)
 
     def make_copy():
@@ -2983,14 +3024,14 @@ def cmd_guard(args):
         keep = "excising" if owed == "excising" else True
         _guard_store(sid, dict(state, owed=keep))
         notify_on = _notify_enabled()
-        from refusectomy.proxy import notify
+        from refusectomy import desktop
         if notify_on:
-            notify("refusectomy", ended_notice(), wait_s=2.0)
+            desktop.notify("refusectomy", ended_notice(), wait_s=2.0)
         if want_copy and keep is True and not too_big:
             copy = make_copy()
             _guard_store(sid, dict(state, owed=True))
             if copy and notify_on:
-                notify("refusectomy", f"Clean copy without the decline's debris: /resume {copy}",
+                desktop.notify("refusectomy", f"Clean copy without the decline's debris: /resume {copy}",
                        wait_s=2.0)
         return 0
     copy, note = None, None
@@ -3006,7 +3047,7 @@ def cmd_guard(args):
                         resumed=resumed, fallback=latched, subagent_refusals=n_sub,
                         clean_copy=copy, new_subagent=0 if main_rose else new_sub,
                         subagent_models=tuple(r[1] for r in ref.values() if r[4]),
-                        excise_note=note, plugin=mod,
+                        excise_note=note, plugin=mod, copy_declined=again,
                         excise_command=(getattr(args, "excise_command", "/excise") or None)
                         if mod else None)
     _guard_store(sid, state)
@@ -3019,8 +3060,8 @@ def cmd_guard(args):
         # The notification is for a decline this run counted: one a settings hook counted
         # first has had its own, and is only owed the in-app warning.
         if event == "StopFailure" and rose and _notify_enabled():
-            from refusectomy.proxy import notify
-            notify("refusectomy", ended_notice(), wait_s=2.0)
+            from refusectomy import desktop
+            desktop.notify("refusectomy", ended_notice(), wait_s=2.0)
     print(json.dumps(out))
     return 0
 

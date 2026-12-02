@@ -26,16 +26,15 @@ import http.client
 import http.server
 import json
 import os
-import shutil
 import socket
 import ssl
-import subprocess
 import sys
 import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
 
+from refusectomy.desktop import notify  # noqa: F401  (also its old home, for importers)
 from refusectomy.providers import ResponseReader, Outcome, last_user_text
 
 HOP = {"connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
@@ -116,25 +115,6 @@ def describe(sig: dict) -> str:
     if sig.get("prompt"):
         bits.append(f"prompt=sha256:{sig['prompt']['sha256_12']} {sig['prompt']['chars']}c")
     return "  ".join(bits)
-
-
-def notify(title: str, line: str, wait_s: float = 0) -> None:
-    """Best-effort desktop notification; never raises. `wait_s` waits that long for it to
-    be handed over -- a hook's process may be cleaned up the moment the hook exits."""
-    try:
-        if shutil.which("notify-send"):
-            p = subprocess.Popen(["notify-send", title, line], stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-        elif sys.platform == "darwin" and shutil.which("osascript"):
-            p = subprocess.Popen(["osascript", "-e", f"display notification {json.dumps(line)} "
-                                                     f"with title {json.dumps(title)}"],
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        else:
-            return
-        if wait_s:
-            p.wait(timeout=wait_s)
-    except Exception:
-        pass
 
 
 class _TooLarge(Exception):

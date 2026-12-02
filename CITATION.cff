@@ -15,7 +15,7 @@ repository-code: https://github.com/Binomica-Labs/refusectomy
 repository-artifact: https://pypi.org/project/refusectomy/
 license: MIT
 version: 0.3.0
-date-released: '2026-12-01'
+date-released: '2026-12-02'
 abstract: >-
   Refusectomy finds, explains and monitors safety-classifier refusals in CLI coding
   agents. For Claude Code it reads the session transcripts to measure how declines

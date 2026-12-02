@@ -1,11 +1,9 @@
 """Agent log readers and the live watch, on fixtures for every source."""
-import io
 import json
 import os
 import shutil
 import sys
 import tempfile
-import time
 import unittest
 from datetime import datetime, timedelta, timezone
 

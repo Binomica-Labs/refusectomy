@@ -1,9 +1,10 @@
 {
   "name": "refusectomy",
   "version": "0.3.0",
-  "description": "Warns you when a Claude Code session declines, and /excise moves you to a clean copy of it. Needs Python 3.10+.",
+  "description": "Warns you when a Claude Code session declines, and /excise moves you to a clean copy of it. Needs Python 3.9 or newer.",
   "author": { "name": "Sebastian S. Cocioba, Binomica Labs" },
   "homepage": "https://github.com/Binomica-Labs/refusectomy",
   "repository": "https://github.com/Binomica-Labs/refusectomy",
-  "license": "MIT"
+  "license": "MIT",
+  "network": { "hosts": [] }
 }

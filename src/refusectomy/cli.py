@@ -33,7 +33,8 @@ Claude Code (transcript forensics; --cwd DIR before the command limits to one pr
   report     support-ticket bundle for a classifier false positive, digest-only
   excise     write a clean copy of a declined session -- the decline's debris removed, your
              messages and work kept -- to resume with /resume (--dry-run to preview)
-  hook       hook entry points:  refusectomy hook claude-code [--excise]   (Stop / SessionStart)
+  hook       hook entry points:  refusectomy hook claude-code [--excise]
+             (Stop / StopFailure / SessionStart)
 
 refusectomy COMMAND --help for each command's options.  refusectomy --version
 """
@@ -54,6 +55,16 @@ def _command(argv: list[str]) -> tuple[str | None, int]:
     return None, i
 
 
+def _top_cwd(top: list[str]) -> str | None:
+    """The --cwd given before the command, in either spelling, if any."""
+    for j, a in enumerate(top):
+        if a == "--cwd" and j + 1 < len(top):
+            return top[j + 1]
+        if a.startswith("--cwd="):
+            return a[len("--cwd="):]
+    return None
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     cmd, i = _command(argv)
@@ -61,6 +72,12 @@ def main(argv: list[str] | None = None) -> int:
         print(HELP)
         return 0
     rest = argv[i + 1:]
+    cwd = _top_cwd(argv[:i])
+    if cwd is not None and cmd in ("watch", "proxy", "agents"):
+        # Read before the command, it used to be dropped without a word.
+        print(f"refusectomy: --cwd limits the Claude Code commands to one project; "
+              f"{cmd} has no such limit.", file=sys.stderr)
+        return 2
     if cmd == "watch":
         from refusectomy.watch import main as run
         return run(rest)
@@ -72,7 +89,10 @@ def main(argv: list[str] | None = None) -> int:
         return run(rest)
     if cmd == "excise":
         from refusectomy.excise import main as run
-        return run(rest)
+        # `refusectomy --cwd DIR excise` means the session in DIR, as it does for the
+        # engine's commands; excise's own --cwd, after the command, still wins.
+        has_own = any(a == "--cwd" or a.startswith("--cwd=") for a in rest)
+        return run(rest if cwd is None or has_own else ["--cwd", cwd, *rest])
     from refusectomy import claude_code
     if cmd == "hook":
         if not rest or rest[0] in {"-h", "--help"}:
