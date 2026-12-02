@@ -78,8 +78,10 @@ function shown(text: string) {
 // undefined: not looked for yet; null: none found on PATH (said once).
 let python: string[] | null | undefined
 let saidNoPython = false
-// Checks begun since this module loaded.
+// Checks begun since this module loaded: one at every turn's end and every session start.
 let checks = 0
+// Each /excise's move; a newer /excise supersedes an older one still waiting to move.
+let moves = 0
 
 // The names a Python 3.9+ goes by, in order. On Windows `python3` and `python` can be the
 // Store's placeholders, which exit non-zero, and the launcher `py -3` is the one installed.
@@ -196,8 +198,22 @@ async function look($: EngineInterface): Promise<void> {
   if (said?.refusectomy !== undefined) showCounts($, said.refusectomy, await canExcise($))
 }
 
-async function moveTo($: EngineInterface, id: string, res: Excised): Promise<void> {
+// Where /excise left the window: its session, which /excise it was, and the checks by then.
+type From = { session: string; move: number; checks: number }
+
+async function moveTo($: EngineInterface, id: string, res: Excised, from: From): Promise<void> {
   for (let attempt = 0; attempt < MOVE_TRIES; attempt++) {
+    // The window may have moved on while this waited for it to be free. A newer /excise
+    // moves it instead; in another session now, the person went there themselves.
+    if (from.move !== moves) return
+    if ((await $.session.id().catch(() => from.session)) !== from.session) return
+    if (checks !== from.checks) {
+      // A turn ended here since the copy was cut, so the copy lacks it.
+      $.ui.toast('a turn ran here after the copy was made, so it lacks that turn. Type /excise again for a copy that has it.', {
+        timeoutMs: 20_000,
+      })
+      return
+    }
     let moved: Awaited<ReturnType<EngineInterface['session']['load']>>
     try {
       moved = await $.session.load({ id })
@@ -266,6 +282,7 @@ export const register: Register = on => {
 
   on('command.run', { command: 'excise' }, async $ => {
     const sid = await $.session.id()
+    const from: From = { session: sid, move: ++moves, checks }
     let ran: Ran | undefined
     try {
       ran = await engine($, ['excise', '--session', sid, '--json'], undefined, EXCISE_TIMEOUT_MS)
@@ -294,7 +311,7 @@ export const register: Register = on => {
     }
     // Moved once this command has finished, so its own output stays in this session's
     // transcript and none of it lands in the copy.
-    $.clock.after(0, () => void moveTo($, id, res).catch(() => undefined))
+    $.clock.after(0, () => void moveTo($, id, res, from).catch(() => undefined))
     return shown(`moving this window to a clean copy of the session (${id}).`)
   })
 }

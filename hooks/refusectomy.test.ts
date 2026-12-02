@@ -10,7 +10,8 @@ type Engine = (args: readonly string[], stdin: string | undefined) => Out
 const WARNING = 'refusectomy: 2nd decline in this session (bio).\n  Or carry on ...'
 
 // only: the one interpreter name that answers the probe (default: any).
-type Opts = { python?: boolean; only?: string; loads?: (id: string) => object; surfaces?: string[] }
+// sid: the window's session, which a test may change under the plugin.
+type Opts = { python?: boolean; only?: string; loads?: (id: string) => object; surfaces?: string[]; sid?: { now: string } }
 
 function world(on: On, engine: Engine, opts: Opts = {}) {
   const seen = {
@@ -50,7 +51,7 @@ function world(on: On, engine: Engine, opts: Opts = {}) {
     seen.toasts.push(e.text)
     return { value: undefined }
   })
-  on('session.id', () => ({ value: 'source-sid' }))
+  on('session.id', () => ({ value: opts.sid?.now ?? 'source-sid' }))
   on('session.surfaces', () => ({ value: (opts.surfaces ?? ['terminal']) as never }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   // Only the engine can bind a session (a test's hook may answer { skip } alone), so here
@@ -294,6 +295,54 @@ test('/excise with nothing to remove, busy, a failed copy, no transcript, or a d
     await clock.advance(1000)
   }
   expect(seen.loads).toHaveLength(0)
+})
+
+const busy = () => {
+  throw new Error('under a turn')
+}
+
+test('a turn that ends here before the window moves stops the move: the copy lacks it', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, args => (args[0] === 'excise' ? said({ written: true, fork_session: 'copy-sid' }) : silent), {
+    loads: busy,
+  })
+  await $.command.run(typed)
+  await clock.advance(0)                      // first try: the window is busy
+  await $.classic.Stop({ stop_hook_active: false })   // a turn ran and ended here
+  await clock.advance(5_000)
+  expect(seen.loads).toEqual(['copy-sid'])    // never tried again
+  expect(seen.toasts.at(-1)).toContain('Type /excise again for a copy that has it')
+})
+
+test('a window that went to another session meanwhile is left there', async ($, on) => {
+  const clock = mock.clock(on)
+  const sid = { now: 'source-sid' }
+  const seen = world(on, args => (args[0] === 'excise' ? said({ written: true, fork_session: 'copy-sid' }) : silent), {
+    loads: busy,
+    sid,
+  })
+  await $.command.run(typed)
+  await clock.advance(0)
+  sid.now = 'other-sid'                       // /resume or /clear, typed while it waited
+  await clock.advance(20_000)
+  expect(seen.loads).toEqual(['copy-sid'])
+  expect(seen.toasts).toEqual([])             // the person chose to be there: nothing to say
+})
+
+test('a newer /excise takes over from an older one still waiting to move', async ($, on) => {
+  const clock = mock.clock(on)
+  let n = 0
+  const seen = world(on, args => (args[0] === 'excise' ? said({ written: true, fork_session: `copy-${++n}` }) : silent), {
+    loads: busy,
+  })
+  await $.command.run(typed)
+  await clock.advance(0)
+  await clock.advance(1_000)
+  await $.command.run(typed)
+  const at = seen.loads.length
+  await clock.advance(20_000)
+  expect(seen.loads.slice(at).every(id => id === 'copy-2')).toBe(true)
+  expect(seen.toasts.filter(t => t.startsWith('could not move'))).toHaveLength(1)
 })
 
 test('/excise when the window will not move: /excise again, never an id to copy', async ($, on) => {

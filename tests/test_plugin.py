@@ -320,12 +320,14 @@ class Launcher(unittest.TestCase):
         self.assertIn("1st decline", out["systemMessage"])
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "xdg", "refusectomy", "guard", "s1.json")))
 
-    def test_a_checkout_that_keeps_reports_keeps_its_state_there(self):
+    def test_a_reports_folder_beside_a_checkout_is_never_taken_for_the_state(self):
+        # It once was, when the checkout had .git: then the plugin kept one record and the
+        # command line another, and one decline was told twice.
         os.makedirs(os.path.join(self.plug, ".git"))
         os.makedirs(os.path.join(self.plug, "reports"))
         self.run_hook(self.env)
-        self.assertTrue(os.path.isfile(os.path.join(self.plug, "reports", "guard", "s1.json")))
-        self.assertFalse(os.path.exists(os.path.join(self.tmp, "xdg", "refusectomy")))
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "xdg", "refusectomy", "guard", "s1.json")))
+        self.assertEqual(os.listdir(os.path.join(self.plug, "reports")), [])
 
     def test_an_installed_copy_does_not_use_the_reports_it_was_copied_with(self):
         # Claude Code copies a plugin's folder, ignored files too, without .git: a reports/
