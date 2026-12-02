@@ -104,6 +104,29 @@ class Surface(Compact):
         self.assertIn("already carries", msg)
         self.assertIn("/excise", msg)
 
+    def test_a_look_gives_the_count_and_leaves_the_news_for_the_next_check(self):
+        # The plugin installed or reloaded mid-session: no hook payload, just the id.
+        path = self.declined()
+        rc, out = self.run_cli("guard", *MOD, "--peek", "--session", "s1", "--no-stdin")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(out),
+                         {"refusectomy": {"session": "s1", "declines": 1, "subagentDeclines": 0}})
+        self.assertFalse(os.path.exists(rd._guard_path("s1")))   # nothing stored
+        self.assertEqual(self.sent, [])
+        self.assertIn("1st decline", self.guard(path, *MOD)["systemMessage"])
+
+    def test_a_look_at_a_session_with_no_transcript_yet_says_nothing(self):
+        rc, out = self.run_cli("guard", *MOD, "--peek", "--session", "s-new", "--no-stdin")
+        self.assertEqual((rc, out), (0, ""))
+
+    def test_where_excise_cannot_be_run_it_is_not_offered(self):
+        path = self.declined()
+        msg = self.guard(path, *MOD, "--excise-command", "")["systemMessage"]
+        self.assertIn("1st decline", msg)
+        self.assertNotIn("/excise", msg)
+        self.assertNotIn("refusectomy profile", msg)            # still no command-line hints
+        self.assertNotIn("refusectomy session --live", msg)
+
     def test_a_clean_session_reports_its_zero_count_and_nothing_else(self):
         c = self.cwd
         path = self.put("s1", [user("s1", "u1", "a", 0, c), asst("s1", "r1", 1, c)])
@@ -198,35 +221,50 @@ def own_notices():
         # The plugin's line in the transcript, kept under the plugin's name.
         R("p1", "h2", "system", subtype="informational", level="info",
           content="refusectomy: this session already carries 1 decline (bio)."),
+        # An earlier /excise: the line echoing it, and its answer under the plugin's name.
+        R("x1", "p1", "system", subtype="local_command",
+          content="<command-name>/excise</command-name>\n            "
+                  "<command-message>excise</command-message>\n            <command-args></command-args>"),
+        R("x2", "x1", "system", subtype="local_command",
+          content="<local-command-stdout>refusectomy: moving this window to a clean copy of the "
+                  "session (c1).</local-command-stdout>"),
         # Look-alikes, all kept: the person's words, the model's, another plugin's line,
         # another hook's message, and a hook run whose output is not the guard's.
-        R("u3", "p1", "user", message={"role": "user", "content": "refusectomy: what does it do?"}),
+        R("u3", "x2", "user", message={"role": "user", "content": "refusectomy: what does it do?"}),
         R("o1", "u3", "system", subtype="informational", level="info",
           content="other: refusectomy: was mentioned"),
         R("o2", "o1", "attachment", attachment={"type": "hook_system_message", "content": "lint: ok"}),
         R("o3", "o2", "attachment", attachment={"type": "hook_success",
                                                  "stdout": "refusectomy: plain words, not the guard's"}),
         R("o4", "o3", "system", subtype="local_command", content="refusectomy: not a notice kind"),
-        R("a3", "o4", "assistant", requestId="q3",
+        R("o5", "o4", "system", subtype="local_command",
+          content="<command-name>/model</command-name>\n            <command-args>opus</command-args>"),
+        R("o6", "o5", "system", subtype="local_command",
+          content="<local-command-stdout>other: refusectomy: moving</local-command-stdout>"),
+        R("o7", "o6", "system", subtype="away_summary", content="refusectomy: the recap names it"),
+        R("u4", "o7", "user", message={"role": "user",
+                                       "content": "<command-name>/excise</command-name> is what I typed"}),
+        R("a3", "u4", "assistant", requestId="q3",
           message={"stop_reason": "end_turn", "content": [{"type": "text", "text": "refusectomy: a tool"}]}),
     ]
 
 
 class OwnNotices(Compact):
-    def test_the_copy_leaves_out_this_tools_own_warnings_and_nothing_like_them(self):
+    def test_the_copy_leaves_out_this_tools_own_lines_and_nothing_like_them(self):
         recs = own_notices()
         path = self.put("s1", recs)
         res = excise.make_clean_copy(path, "s1")
         self.assertTrue(res["written"], res["problems"])
         got = excise._read(res["path"])
-        self.assertEqual([r.get("uuid") for r in got[1:]], ["u1", "a1", "u2", "u3", "o1", "o2", "o3", "o4", "a3"])
-        self.assertEqual(res["removed"]["own_notices"], 3)
+        self.assertEqual([r.get("uuid") for r in got[1:]],
+                         ["u1", "a1", "u2", "u3", "o1", "o2", "o3", "o4", "o5", "o6", "o7", "u4", "a3"])
+        self.assertEqual(res["removed"]["own_notices"], 5)
         self.assertEqual(next(r for r in got if r.get("uuid") == "u3")["parentUuid"], "u2")
         want, n = excise.excise_records(recs, "s1", res["fork_session"])
         self.assertEqual(got, want)                          # the reference plan agrees
         self.assertEqual(res["removed"], n)
         self.assertEqual(excise.verify(recs, got), [])
-        self.assertIn("3 of refusectomy's own warning(s)", excise.describe(res))
+        self.assertIn("5 of refusectomy's own line(s)", excise.describe(res))
 
     def test_warnings_alone_are_no_reason_for_a_copy(self):
         recs = [r for r in own_notices() if r["uuid"] not in ("a2", "s2")]
@@ -283,12 +321,22 @@ class Launcher(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(self.tmp, "xdg", "refusectomy", "guard", "s1.json")))
 
     def test_a_checkout_that_keeps_reports_keeps_its_state_there(self):
+        os.makedirs(os.path.join(self.plug, ".git"))
         os.makedirs(os.path.join(self.plug, "reports"))
         self.run_hook(self.env)
         self.assertTrue(os.path.isfile(os.path.join(self.plug, "reports", "guard", "s1.json")))
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "xdg", "refusectomy")))
 
+    def test_an_installed_copy_does_not_use_the_reports_it_was_copied_with(self):
+        # Claude Code copies a plugin's folder, ignored files too, without .git: a reports/
+        # there is a snapshot of the checkout's, so the state goes where it always goes.
+        os.makedirs(os.path.join(self.plug, "reports"))
+        self.run_hook(self.env)
+        self.assertTrue(os.path.isfile(os.path.join(self.tmp, "xdg", "refusectomy", "guard", "s1.json")))
+        self.assertEqual(os.listdir(os.path.join(self.plug, "reports")), [])
+
     def test_refusectomy_home_wins_over_a_reports_folder(self):
+        os.makedirs(os.path.join(self.plug, ".git"))
         os.makedirs(os.path.join(self.plug, "reports"))
         home = os.path.join(self.tmp, "home")
         self.run_hook(dict(self.env, REFUSECTOMY_HOME=home))

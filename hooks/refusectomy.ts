@@ -5,9 +5,10 @@ import type { EngineInterface, Register } from 'claude-code'
  *
  * After every turn (Stop, and StopFailure, which is how a turn ends when a refusal ended
  * it) and on a resume, the engine checks this session for new declines. Its warning is a
- * line in the transcript you see, never sent to the model and never stored, and the status
- * line keeps the count: feeding "you were just declined" back into the context that
- * declined is how one decline becomes a run of them.
+ * line in the transcript for the person, which the model never reads, and the status line
+ * keeps the count: feeding "you were just declined" back into the context that declined
+ * is how one decline becomes a run of them. Installed or reloaded mid-session, the plugin
+ * puts the session's count on the status line straight away.
  *
  * /excise writes a clean copy of the session (the decline's debris removed, your messages
  * and work kept) and moves this window to it. There is no session id to copy.
@@ -18,9 +19,11 @@ import type { EngineInterface, Register } from 'claude-code'
 
 type Ran = { exitCode: number; stdout: string }
 
+type Counts = { declines?: number; subagentDeclines?: number }
+
 type GuardSaid = {
   systemMessage?: unknown
-  refusectomy?: { declines?: number; subagentDeclines?: number }
+  refusectomy?: Counts
 }
 
 type Excised = {
@@ -45,6 +48,9 @@ const GUARD_TIMEOUT_MS = 9_000
 const EXCISE_TIMEOUT_MS = 300_000
 const MOVE_TRIES = 40
 const MOVE_WAIT_MS = 250
+// A plugin installed or reloaded mid-session hears no SessionStart: its start looks at the
+// session itself, unless a check has begun by then (a new or resumed session has one).
+const START_LOOK_MS = 2_000
 
 function plural(n: number, word: string): string {
   return `${n} ${word}${n === 1 ? '' : 's'}`
@@ -70,6 +76,8 @@ function shown(text: string) {
 // undefined: not looked for yet; null: none found on PATH (said once).
 let python: string[] | null | undefined
 let saidNoPython = false
+// Checks begun since this module loaded.
+let checks = 0
 
 async function findPython($: EngineInterface): Promise<string[] | null> {
   for (const exe of ['python3', 'python']) {
@@ -105,7 +113,40 @@ async function engine(
   return $.process.run(argv, stdin === undefined ? { env, timeoutMs } : { env, stdin, timeoutMs })
 }
 
+// /excise is a terminal command: in the desktop app, VS Code or a -p run it is not there
+// to offer.
+async function canExcise($: EngineInterface): Promise<boolean> {
+  try {
+    return (await $.session.surfaces()).includes('terminal')
+  } catch {
+    return true
+  }
+}
+
+function parsed(ran: Ran | undefined): GuardSaid | undefined {
+  if (ran === undefined || ran.exitCode !== 0 || ran.stdout.trim() === '') return undefined
+  try {
+    const said: unknown = JSON.parse(ran.stdout)
+    return typeof said === 'object' && said !== null ? (said as GuardSaid) : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function showCounts($: EngineInterface, counts: Counts, offer: boolean): void {
+  const declines = counts.declines ?? 0
+  const subagent = counts.subagentDeclines ?? 0
+  $.ui.status(
+    declines > 0
+      ? `${plural(declines, 'decline')} in this session${offer ? ' · /excise for a clean copy' : ''}`
+      : subagent > 0
+        ? `${plural(subagent, 'subagent decline')} in this session`
+        : undefined,
+  )
+}
+
 async function guard($: EngineInterface, e: HookPayload): Promise<void> {
+  checks++
   // Only what the engine reads: not the last message, which may be the declined one.
   const payload: HookPayload = {
     session_id: e.session_id,
@@ -114,35 +155,37 @@ async function guard($: EngineInterface, e: HookPayload): Promise<void> {
     hook_event_name: e.hook_event_name,
   }
   if (typeof e.source === 'string') payload.source = e.source
-  const ran = await engine(
-    $,
-    ['hook', 'claude-code', '--surface', 'mod'],
-    JSON.stringify(payload),
-    GUARD_TIMEOUT_MS,
+  const offer = await canExcise($)
+  const said = parsed(
+    await engine(
+      $,
+      ['hook', 'claude-code', '--surface', 'mod', ...(offer ? [] : ['--excise-command', ''])],
+      JSON.stringify(payload),
+      GUARD_TIMEOUT_MS,
+    ),
   )
-  if (ran === undefined || ran.exitCode !== 0 || ran.stdout.trim() === '') return
-  let said: GuardSaid
-  try {
-    said = JSON.parse(ran.stdout) as GuardSaid
-  } catch {
-    return
-  }
-  if (said.refusectomy !== undefined) {
-    const declines = said.refusectomy.declines ?? 0
-    const subagent = said.refusectomy.subagentDeclines ?? 0
-    $.ui.status(
-      declines > 0
-        ? `${plural(declines, 'decline')} in this session · /excise for a clean copy`
-        : subagent > 0
-          ? `${plural(subagent, 'subagent decline')} in this session`
-          : undefined,
-    )
-  }
-  // A line in the transcript the person sees: never sent to the model, and never stored,
-  // so no copy of the session carries it.
+  if (said === undefined) return
+  if (said.refusectomy !== undefined) showCounts($, said.refusectomy, offer)
+  // A line in the transcript for the person: Claude Code keeps it as a notice the model
+  // never reads, and /excise leaves it out of the clean copy.
   if (typeof said.systemMessage === 'string' && said.systemMessage !== '') {
     $.ui.log(oneLine(said.systemMessage))
   }
+}
+
+// The count alone, for the status line: what is new stays new, for the next turn's check
+// to say.
+async function look($: EngineInterface): Promise<void> {
+  const sid = await $.session.id()
+  const said = parsed(
+    await engine(
+      $,
+      ['hook', 'claude-code', '--surface', 'mod', '--peek', '--session', sid, '--no-stdin'],
+      undefined,
+      GUARD_TIMEOUT_MS,
+    ),
+  )
+  if (said?.refusectomy !== undefined) showCounts($, said.refusectomy, await canExcise($))
 }
 
 async function moveTo($: EngineInterface, id: string, res: Excised): Promise<void> {
@@ -156,7 +199,7 @@ async function moveTo($: EngineInterface, id: string, res: Excised): Promise<voi
       continue
     }
     if (moved.skip !== undefined) {
-      $.ui.toast(`the move was stopped (${moved.skip}). The clean copy is ${id}.`, {
+      $.ui.toast(`the move was stopped (${moved.skip}). Type /excise again to move to a clean copy.`, {
         timeoutMs: 20_000,
       })
       return
@@ -166,35 +209,33 @@ async function moveTo($: EngineInterface, id: string, res: Excised): Promise<voi
     $.ui.log(res.summary ? `${said} ${res.summary}` : said)
     return
   }
-  $.ui.toast(`could not move this window. Resume the clean copy with /resume ${id}`, {
+  $.ui.toast('could not move this window just now. Type /excise again to move to a clean copy.', {
     timeoutMs: 20_000,
   })
 }
 
 
 export const register: Register = on => {
-  // Every guard runs after the settings hooks (`next`): if one of them is an older
-  // refusectomy hook, it has counted the decline already, and this run says nothing new.
-  // These hooks only watch, so a failure passes the event through untouched: `next` in a
-  // `.catch` replays what the hook's own call settled, or runs the chain if it never did.
+  // Every check runs before the settings hooks (`next`). An older refusectomy hook among
+  // them shares this state, finds nothing new and says nothing, so a decline is told once,
+  // here, with /excise. These hooks only watch, so a failure passes the event through
+  // untouched: `next` in a `.catch` replays what the hook's own call settled, or runs the
+  // chain if it never did.
   on('classic.Stop', async ($, e, next) => {
-    const done = await next(e)
     await guard($, e).catch(() => undefined)
-    return done
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   on('classic.StopFailure', async ($, e, next) => {
-    const done = await next(e)
     await guard($, e).catch(() => undefined)
-    return done
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   on('classic.SessionStart', async ($, e, next) => {
-    const done = await next(e)
     // Another session in this window now; after a compaction it is still the same one.
     if (e.source !== 'compact') $.ui.status(undefined)
     await guard($, e).catch(() => undefined)
-    return done
+    return next(e)
   }).catch(($, e, next) => next(e))
 
   on('session.start', async ($, e, next) => {
@@ -206,6 +247,12 @@ export const register: Register = on => {
         isTerminalOnly: true,
       })
       .catch(() => undefined)
+    if (e.isInteractive) {
+      const before = checks
+      $.clock.after(START_LOOK_MS, () => {
+        if (checks === before) void look($).catch(() => undefined)
+      })
+    }
     return started
   })
 

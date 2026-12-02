@@ -37,8 +37,10 @@ In Claude Code, type:
 /plugin install refusectomy --marketplace Binomica-Labs/refusectomy
 ```
 
-Answer `y` to add the marketplace, then pick a scope. The plugin carries its own copy of the
-engine, so that is the whole installation. From a shell, the same is
+Answer `y` to add the marketplace, then press Enter for the user scope (every project). The
+plugin carries its own copy of the engine, so that is the whole installation: it starts in
+that session at once, and if the session has already declined, the status line says so with
+`/excise` beside it. From a shell, the same is
 `claude plugin install refusectomy --marketplace Binomica-Labs/refusectomy`.
 
 The command-line tool, for the forensics, the live monitor and the proxy:
@@ -58,7 +60,8 @@ pipx install .                    # from a checkout
   is how one decline turns into a run of them.
 - **`/excise` moves you to a clean copy of the session**: the decline's debris removed, your
   messages and work kept (see [Excise](#excise-a-clean-copy-of-a-declined-session)). There is
-  no session id to copy.
+  no session id to copy. `/excise` is a terminal command: in the desktop app and VS Code the
+  plugin warns and counts, and doesn't offer it.
 - **A turn a refusal ended is shown too.** Claude Code treats such a refusal as an API error and
   fires `StopFailure` instead of `Stop`, and it ignores anything a settings hook prints for that
   event. The plugin shows it anyway, and sends a desktop notification (`{"notify": false}` in
@@ -98,9 +101,9 @@ add the hook to `~/.claude/settings.json` instead:
 
 The warning is shown to you as a `systemMessage`, never added to the model's context. On
 `StopFailure`, where Claude Code shows nothing a hook prints, the hook sends the desktop
-notification and the warning appears at the next turn end. If you later install the plugin
-beside the hook, the two share their state and each warning is shown once; the hook can then
-go.
+notification and the warning appears at the next turn end. If you later install the plugin,
+there is nothing to undo: the plugin speaks first, and the hook, which shares its state, finds
+nothing new and stays quiet. Remove it whenever you like.
 
 ## Excise: a clean copy of a declined session
 
@@ -128,8 +131,9 @@ when a session declines the warning names a clean copy to `/resume`. `refusectom
   subagent's own refused record, never by its wording. A foreground subagent's decline is the
   result of the main model's own tool call, so it stays (removing it would orphan the call), and
   the report counts it.
-- Refusectomy's own warnings about the decline, so the copy doesn't open on one. These are
-  display records the model never reads, each beginning `refusectomy: `; nothing you wrote or
+- Refusectomy's own lines: its warnings about the decline, and an earlier `/excise` with its
+  answer, so the copy doesn't open on them. These are display records the model never reads,
+  each recognised by its kind and its `refusectomy: ` or `/excise` start; nothing you wrote or
   the model said is ever one of them.
 
 **What it keeps: everything else, byte for byte.** That covers your messages, including any that
@@ -249,7 +253,8 @@ The code is in `src/refusectomy/`:
 
 The Claude Code plugin is `.claude-plugin/` and `hooks/`: `refusectomy.ts` shows what the
 engine says and moves the window on `/excise`, and `launch.py` runs the engine the plugin
-carries. `claude --plugin-dir .` loads it from a checkout.
+carries, keeping its state where the command-line tool does. `claude --plugin-dir .` loads it
+from a checkout.
 
 `analysis/` holds exploratory scripts that build on the package.
 

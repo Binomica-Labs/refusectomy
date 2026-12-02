@@ -12,17 +12,24 @@ to break; and a refusal that ends a turn is no longer missed.
 - A decline is shown in the transcript as the turn ends, a turn a refusal ended included,
   which no settings hook can show, and the status line keeps the session's count. Neither
   reaches the model.
+- Installed in a session that has already declined, it puts that session's count on the
+  status line straight away, with `/excise` beside it.
 - `/excise` writes a clean copy of the session and moves the window to it. No session id has
-  to be copied into `/resume`.
-- Clean copies leave out refusectomy's own warnings, so a copy no longer opens on a warning
-  that it still carries the decline. They are display records the model never reads.
-- An older settings hook and the plugin can run side by side: they share their state, and
-  each warning is shown once.
+  to be copied into `/resume`; if the window can't move just then, `/excise` again does it.
+- Clean copies leave out refusectomy's own lines (its warnings, and an earlier `/excise` with
+  its answer), so a copy no longer opens on a warning that it still carries the decline. They
+  are display records the model never reads.
+- An older settings hook needs no editing out: the plugin speaks first, and the hook, which
+  shares its state, finds nothing new and stays quiet.
+- Outside a terminal (the desktop app, VS Code), where `/excise` can't run, nothing offers it.
 - Verified end to end in a real terminal: resume a declined session, `/excise`, and the window
   is in the clean copy, with none of the command's own lines in it. Each behaviour has a test
-  that fails when it is put back wrong: 20 of 20.
+  that fails when it is put back wrong: 32 of 32.
 
 ### Found while using it
+- Installed from a folder, Claude Code copies the whole folder, ignored files included. A copy
+  no longer takes the `reports/` folder it was copied with for its state: that was a snapshot,
+  out of date at once.
 - A refusal that ends a turn fires Claude Code's `StopFailure` hook event, not `Stop`, and
   Claude Code ignores what a hook prints there. So the warning never appeared at the moment it
   mattered most. Register the hook for `StopFailure` too (see the README). There it counts the

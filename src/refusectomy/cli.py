@@ -78,13 +78,16 @@ def main(argv: list[str] | None = None) -> int:
     if cmd == "hook":
         if not rest or rest[0] in {"-h", "--help"}:
             print("usage: refusectomy hook claude-code [--excise] [--session ID] [--no-stdin]\n"
-                  "                                    [--surface hook|mod]\n\n"
+                  "                                    [--surface hook|mod] [--peek]\n"
+                  "                                    [--excise-command CMD]\n\n"
                   "Claude Code Stop / StopFailure / SessionStart hook: warns the user\n"
                   "(systemMessage only, never the model) when the session's decline count\n"
                   "rises. With --excise (or REFUSECTOMY_EXCISE=1, or {\"excise\": true} in\n"
                   "config.json) it also writes a clean copy of the session and names it, to\n"
                   "resume with /resume. --surface mod is the Claude Code plugin's call: it\n"
-                  "shows the warning itself and makes clean copies on /excise.")
+                  "shows the warning itself and makes clean copies on /excise; --peek gives\n"
+                  "only the counts for its status line, and --excise-command names the\n"
+                  "command its warning offers (empty: none, outside a terminal).")
             return 0
         if rest[0] != "claude-code":
             print(f"refusectomy: no hook for {rest[0]!r} yet -- only claude-code. "

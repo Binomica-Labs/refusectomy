@@ -2419,7 +2419,7 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
                   fallback: tuple[str, str] | None = None, subagent_refusals: int = 0,
                   clean_copy: str | None = None, new_subagent: int = 0,
                   subagent_models: tuple = (), excise_note: str | None = None,
-                  excise_command: str | None = None) -> str:
+                  excise_command: str | None = None, plugin: bool = False) -> str:
     """The warning text. Every statistic is read from profile.json or omitted.
 
     Same rule as the playbooks: this must degrade to naming the condition rather than
@@ -2496,7 +2496,7 @@ def guard_message(n_ev: int, n_req: int, cats: list[str], model: str, ctx: int,
         L.append("  copy of this session, with your messages and work all in it.")
     if ctx:
         L.append(f"  This session: {model or '?'} at {fmt_tok(ctx)} context.")
-    if excise_command:
+    if plugin or excise_command:
         return "\n".join(L)   # the plugin: its user may have no `refusectomy` command
     if not p:
         L.append("  (no profile.json yet — run `refusectomy profile` for the"
@@ -2950,6 +2950,12 @@ def cmd_guard(args):
         main_rose = n_ev > seen_ev or (n_ref - n_sub) > (seen_ref - seen_sub)
     # What the plugin keeps on its status line, after every run, warning or not.
     info = {"session": sid, "declines": n_ev or max(0, n_ref - n_sub), "subagentDeclines": n_sub}
+    if mod and getattr(args, "peek", False):
+        # The plugin, loaded mid-session (installed or reloaded): the count for its status
+        # line and nothing else -- no warning, and nothing stored, so the next turn's check
+        # still finds everything new as new.
+        print(json.dumps({"refusectomy": info}))
+        return 0
     said_lately = resumed and not rose and not owed and warned is not None \
         and 0 <= time.time() - warned < RESUME_QUIET_S
     if not (n_ref or n_ev) or not (rose or (resumed or owed) and not failure) or said_lately:
@@ -3026,7 +3032,9 @@ def cmd_guard(args):
                         resumed=resumed, fallback=latched, subagent_refusals=n_sub,
                         clean_copy=copy, new_subagent=0 if main_rose else new_sub,
                         subagent_models=tuple(r[1] for r in ref.values() if r[4]),
-                        excise_note=note, excise_command="/excise" if mod else None)
+                        excise_note=note, plugin=mod,
+                        excise_command=(getattr(args, "excise_command", "/excise") or None)
+                        if mod else None)
     _guard_store(sid, state)
 
     # systemMessage only: shown to the user, never added to the model's context. The
@@ -3121,6 +3129,12 @@ def main(argv=None):
     s.add_argument("--surface", choices=("hook", "mod"), default="hook",
                    help="mod: called by the Claude Code plugin, which shows the warning "
                         "itself (StopFailure included) and makes clean copies on /excise")
+    s.add_argument("--excise-command", default="/excise",
+                   help="with --surface mod: the command the warning offers; empty where the "
+                        "person cannot run it (Claude Code outside a terminal)")
+    s.add_argument("--peek", action="store_true",
+                   help="with --surface mod: print this session's counts only; warn about "
+                        "nothing and store nothing")
     s.set_defaults(fn=cmd_guard)
 
     s = sub.add_parser("bisect", help="active replay to isolate the trigger (needs credentials)")

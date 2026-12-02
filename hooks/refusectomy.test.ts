@@ -9,13 +9,17 @@ type Engine = (args: readonly string[], stdin: string | undefined) => Out
 
 const WARNING = 'refusectomy: 2nd decline in this session (bio).\n  Or carry on ...'
 
-function world(on: On, engine: Engine, opts: { python?: boolean; loads?: (id: string) => object } = {}) {
+type Opts = { python?: boolean; loads?: (id: string) => object; surfaces?: string[] }
+
+function world(on: On, engine: Engine, opts: Opts = {}) {
   const seen = {
     runs: [] as { args: readonly string[]; stdin: string | undefined }[],
     status: [] as (string | undefined)[],
     toasts: [] as string[],
     logs: [] as string[],
     loads: [] as string[],
+    // What ran, in order: the engine, or the settings hooks beneath the plugin.
+    order: [] as string[],
   }
   on('ui.log', (_, e) => {
     seen.logs.push(e.text)
@@ -29,6 +33,7 @@ function world(on: On, engine: Engine, opts: { python?: boolean; loads?: (id: st
     const at = e.argv.findIndex(a => a.endsWith('/hooks/launch.py'))
     const args = e.argv.slice(at + 1)
     seen.runs.push({ args, stdin: e.init?.stdin })
+    seen.order.push('engine')
     return { value: ran(engine(args, e.init?.stdin)) }
   })
   on('process.hookEnv', () => ({ value: {} }))
@@ -41,6 +46,7 @@ function world(on: On, engine: Engine, opts: { python?: boolean; loads?: (id: st
     return { value: undefined }
   })
   on('session.id', () => ({ value: 'source-sid' }))
+  on('session.surfaces', () => ({ value: (opts.surfaces ?? ['terminal']) as never }))
   on('command.register', (_, e) => ({ value: { command: e.name } }))
   // Only the engine can bind a session (a test's hook may answer { skip } alone), so here
   // every move is held; the move itself is exercised end to end, in a real terminal.
@@ -51,9 +57,13 @@ function world(on: On, engine: Engine, opts: { python?: boolean; loads?: (id: st
   })
   // Nothing sits beneath the plugin in a test: these stand for the settings hooks and the
   // engine's own session start, answering as an empty chain does.
-  on('classic.Stop', () => ({}))
-  on('classic.StopFailure', () => ({}))
-  on('classic.SessionStart', () => ({}))
+  const settings = () => {
+    seen.order.push('settings')
+    return {}
+  }
+  on('classic.Stop', settings)
+  on('classic.StopFailure', settings)
+  on('classic.SessionStart', settings)
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   return seen
 }
@@ -69,7 +79,7 @@ const typed = {
 }
 const silent: Out = { exitCode: 0, stdout: '' }
 
-test('a decline at the end of a turn is shown to the person and stored nowhere', async ($, on) => {
+test('a decline at the end of a turn is shown to the person, ahead of the settings hooks', async ($, on) => {
   const seen = world(on, () =>
     said({ systemMessage: WARNING, refusectomy: { declines: 2, subagentDeclines: 0 } }),
   )
@@ -84,10 +94,53 @@ test('a decline at the end of a turn is shown to the person and stored nowhere',
   expect(payload.last_assistant_message).toBeUndefined()
   expect(Object.keys(payload).sort()).toEqual(['cwd', 'hook_event_name', 'session_id', 'transcript_path'])
 
-  // A transcript line for the person: nothing is stored, nothing reaches the model.
+  // A transcript line for the person: nothing is appended for the model to read.
   expect(seen.logs).toEqual(['2nd decline in this session (bio). Or carry on ...'])
   expect(rows.appended()).toHaveLength(0)
   expect(seen.status.at(-1)).toBe('2 declines in this session · /excise for a clean copy')
+  // First, so an older refusectomy hook beneath, sharing the state, has nothing new to say.
+  expect(seen.order).toEqual(['engine', 'settings'])
+})
+
+test('outside a terminal /excise is not there, so nothing offers it', async ($, on) => {
+  const seen = world(on, () => said({ systemMessage: WARNING, refusectomy: { declines: 2 } }), {
+    surfaces: ['vscode'],
+  })
+  await $.classic.Stop({ stop_hook_active: false })
+  expect(seen.runs[0]?.args).toEqual(['hook', 'claude-code', '--surface', 'mod', '--excise-command', ''])
+  expect(seen.status.at(-1)).toBe('2 declines in this session')
+})
+
+test('installed or reloaded mid-session: the count is on the status line straight away', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, () => said({ refusectomy: { declines: 5, subagentDeclines: 0 } }))
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  expect(seen.runs).toHaveLength(0)
+  await clock.advance(2_000)
+  expect(seen.runs.map(r => r.args)).toEqual([
+    ['hook', 'claude-code', '--surface', 'mod', '--peek', '--session', 'source-sid', '--no-stdin'],
+  ])
+  expect(seen.status).toEqual(['5 declines in this session · /excise for a clean copy'])
+  // The count only: the warning is the next turn's check's to give.
+  expect(seen.logs).toHaveLength(0)
+})
+
+test('a session that starts with its own SessionStart check is not looked at twice', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, () => silent)
+  await $.session.start({ cwd: '/', surface: 'terminal', isInteractive: true })
+  await $.classic.SessionStart({ source: 'startup' })
+  await clock.advance(10_000)
+  expect(seen.runs).toHaveLength(1)
+  expect(seen.runs[0]?.args).not.toContain('--peek')
+})
+
+test('a -p run has no status line to fill', async ($, on) => {
+  const clock = mock.clock(on)
+  const seen = world(on, () => said({ refusectomy: { declines: 5 } }))
+  await $.session.start({ cwd: '/', surface: null, isInteractive: false })
+  await clock.advance(10_000)
+  expect(seen.runs).toHaveLength(0)
 })
 
 test('a turn a refusal ended (StopFailure) is shown the same way, at once', async ($, on) => {
@@ -186,10 +239,10 @@ test('/excise writes the copy, then asks to move the window to it', async ($, on
 
   await clock.advance(0)
   expect(seen.loads).toEqual(['copy-sid'])
-  // Held: nothing is said in the session, and the copy is named for /resume.
+  // Held: nothing is said in the session, and there is no id to copy: /excise again.
   expect(rows.appended()).toHaveLength(0)
   expect(seen.logs).toHaveLength(0)
-  expect(seen.toasts.at(-1)).toBe('the move was stopped (held by the test). The clean copy is copy-sid.')
+  expect(seen.toasts.at(-1)).toBe('the move was stopped (held by the test). Type /excise again to move to a clean copy.')
 })
 
 test('/excise with nothing to remove, busy, a failed copy, or no transcript says so and stays', async ($, on) => {
@@ -212,7 +265,7 @@ test('/excise with nothing to remove, busy, a failed copy, or no transcript says
   expect(seen.loads).toHaveLength(0)
 })
 
-test('/excise when the window will not move: the copy is named to /resume by hand', async ($, on) => {
+test('/excise when the window will not move: /excise again, never an id to copy', async ($, on) => {
   const clock = mock.clock(on)
   const seen = world(
     on,
@@ -222,5 +275,6 @@ test('/excise when the window will not move: the copy is named to /resume by han
   await $.command.run(typed)
   await clock.advance(60_000)
   expect(seen.loads.length).toBeGreaterThan(1)
-  expect(seen.toasts.at(-1)).toContain('/resume copy-sid')
+  expect(seen.toasts.at(-1)).toBe('could not move this window just now. Type /excise again to move to a clean copy.')
+  expect(seen.toasts.join(' ')).not.toContain('copy-sid')
 })

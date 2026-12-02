@@ -53,6 +53,10 @@ NOTICE_MAX = 4000      # a meta notice is a short harness message, not a documen
 AGENT_NOTICE_MAX = 8000   # a declined agent's notice is short; a long one carries its results
 OWN_NOTICE_MAX = 8000     # this tool's warning is a dozen lines
 OWN = "refusectomy: "     # how every warning this tool shows begins
+# /excise's own rows: the line echoing the command, and its answer, which Claude Code keeps
+# under the plugin's name. A second /excise (the window did not move, say) would otherwise
+# carry the first one's "moving this window to ..." into its copy.
+EXCISE_ROWS = ("<command-name>/excise</command-name>", "<local-command-stdout>" + OWN)
 STALE_LOCK_S = 300     # no copy takes this long; a lock this old was left by a dead process
 STALE_TMP_S = 600
 _TMP_NAME = re.compile(r"^[0-9a-f-]{36}\.jsonl\.\d+\.tmp$")
@@ -114,14 +118,17 @@ def _is_agent_notice(r: dict, agent_rids) -> bool:
 
 
 def _is_own_notice(r: dict) -> bool:
-    """One of this tool's own warnings: only ever a display record, which the model never
+    """One of this tool's own lines: only ever a display record, which the model never
     reads -- the plugin's transcript line (Claude Code keeps a plugin's line as an
-    informational system record, under the plugin's name) or what a settings hook's
-    warning left: its message and the record of its run. Nothing the person wrote or the
-    model said is one of these kinds, whatever its words."""
+    informational system record, under the plugin's name), an earlier /excise and its
+    answer, or what a settings hook's warning left: its message and the record of its run.
+    Nothing the person wrote or the model said is one of these kinds, whatever its words."""
     t = r.get("type")
     if t == "system":
-        text = r.get("content") if r.get("subtype") == "informational" else None
+        c = r.get("content")
+        if r.get("subtype") == "local_command":
+            return isinstance(c, str) and len(c) < OWN_NOTICE_MAX and c.startswith(EXCISE_ROWS)
+        text = c if r.get("subtype") == "informational" else None
     elif t == "attachment" and isinstance(r.get("attachment"), dict):
         a = r["attachment"]
         text = (a.get("content") if a.get("type") == "hook_system_message" else
@@ -738,7 +745,7 @@ def describe(res: dict) -> str:
     if n.get("agent_notices"):
         parts.append(f"{n['agent_notices']} declined subagent notice(s)")
     if n.get("own_notices"):
-        parts.append(f"{n['own_notices']} of refusectomy's own warning(s)")
+        parts.append(f"{n['own_notices']} of refusectomy's own line(s)")
     if n["tool_results"]:
         parts.append(f"{n['tool_results']} tool result(s) of declined calls")
     s = (f"clean copy {res['fork_session']} -- removed " + ", ".join(parts)
