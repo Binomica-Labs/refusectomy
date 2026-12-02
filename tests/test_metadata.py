@@ -53,6 +53,13 @@ class Metadata(unittest.TestCase):
         self.assertEqual(claimed, tested)
         self.assertEqual(claimed[0], floor)
 
+    def test_every_readme_link_works_on_pypi_too(self):
+        # PyPI renders the README with no repository around it and no heading anchors: a
+        # relative link or a bare #anchor there leads nowhere.
+        links = re.findall(r"\]\(([^)]+)\)", read("README.md"))
+        self.assertTrue(links)
+        self.assertEqual([u for u in links if not u.startswith(("https://", "http://"))], [])
+
     def test_the_plugin_declares_that_it_reaches_no_network_host(self):
         # The README says nothing here sends requests of its own; the manifest says so too,
         # where Claude Code's plugin checks read it.

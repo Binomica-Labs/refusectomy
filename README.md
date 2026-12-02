@@ -76,7 +76,7 @@ desktop app and VS Code the plugin can't switch sessions, so it warns and counts
 offering `/excise`.
 
 To turn off desktop notifications, put `{"notify": false}` in `config.json` in the
-[state folder](#privacy).
+[state folder](https://github.com/Binomica-Labs/refusectomy#privacy).
 
 ## What /excise removes
 
