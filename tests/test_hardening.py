@@ -1179,3 +1179,244 @@ class Forensics(Compact):
         hits = rd.memory_leaks([f], {rd._sha12(REFUSED)})
         self.assertLess(time.perf_counter() - t0, 0.5)
         self.assertEqual([h[1] for h in hits], [3])          # found, by line, not printed
+
+
+# ---------------------------------------------------------------- proxy, reader, watch: review
+
+class RawUpstream:
+    """An upstream that answers each request with bytes a test chooses, on loopback."""
+
+    def __init__(self, answer):
+        self.answer, self.sock = answer, socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(8)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                c, _ = self.sock.accept()
+            except OSError:
+                return
+            with c:
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    d = c.recv(65536)
+                    if not d:
+                        break
+                    data += d
+                n = int(re.search(rb"(?i)content-length:\s*(\d+)", data).group(1)) if b"ength" in data else 0
+                while len(data.partition(b"\r\n\r\n")[2]) < n:
+                    data += c.recv(65536)
+                c.sendall(self.answer(data))
+
+    def close(self):
+        self.sock.close()
+
+
+def ask(port, request: bytes, timeout=5.0) -> bytes:
+    s = socket.create_connection(("127.0.0.1", port), timeout=timeout)
+    s.sendall(request)
+    out = b""
+    try:
+        while True:
+            d = s.recv(65536)
+            if not d:
+                break
+            out += d
+    except socket.timeout:
+        out += b"<<timeout>>"
+    s.close()
+    return out
+
+
+class ProxyReview(unittest.TestCase):
+    def relay(self, answer, request):
+        up = RawUpstream(answer)
+        signals = []
+        px = serve(proxy.ProxyServer(("127.0.0.1", 0), {"openai": ("openai", f"http://127.0.0.1:{up.port}")},
+                                     signals.append, timeout_s=5))
+        try:
+            return ask(px.server_address[1], request), signals
+        finally:
+            px.shutdown()
+            px.server_close()
+            up.close()
+
+    def test_an_early_hint_is_read_past_and_the_answer_relayed(self):
+        body = b'{"choices":[{"finish_reason":"stop","message":{"content":"hi"}}]}'
+        got, sig = self.relay(
+            lambda req: b"HTTP/1.1 103 Early Hints\r\nLink: </x>; rel=preload\r\n\r\n"
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n"
+                        b"Connection: close\r\n\r\n%s" % (len(body), body),
+            b"POST /openai/v1/x HTTP/1.1\r\nHost: p\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        self.assertTrue(got.startswith(b"HTTP/1.1 200"), got[:80])
+        self.assertIn(b'"hi"', got)
+        self.assertEqual(sig[0]["status"], 200)
+
+    def test_head_keeps_its_length_and_204_carries_none(self):
+        got, _ = self.relay(lambda req: b"HTTP/1.1 200 OK\r\nContent-Length: 12345\r\n\r\n",
+                            b"HEAD /openai/v1/x HTTP/1.1\r\nHost: p\r\nConnection: close\r\n\r\n")
+        self.assertIn(b"Content-Length: 12345", got)
+        got, _ = self.relay(lambda req: b"HTTP/1.1 204 No Content\r\n\r\n",
+                            b"POST /openai/v1/x HTTP/1.1\r\nHost: p\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        self.assertTrue(got.startswith(b"HTTP/1.1 204"))
+        self.assertNotIn(b"Content-Length", got)
+        self.assertNotIn(b"Transfer-Encoding", got)
+
+    def test_an_http10_client_gets_a_body_it_can_read(self):
+        got, _ = self.relay(lambda req: b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello",
+                            b"POST /openai/v1/x HTTP/1.0\r\nContent-Length: 0\r\n\r\n")
+        head, _, body = got.partition(b"\r\n\r\n")
+        self.assertNotIn(b"chunked", head)
+        self.assertEqual(body, b"hello")
+
+    def test_a_path_that_is_not_ascii_gets_an_answer(self):
+        got, _ = self.relay(lambda req: b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n",
+                            b"GET /openai/v1/\xe9t\xe9 HTTP/1.1\r\nHost: p\r\nConnection: close\r\n\r\n")
+        self.assertTrue(got.startswith(b"HTTP/1.1 400"), got[:60])
+
+    def test_upstreams_are_checked_when_the_proxy_starts(self):
+        for bad in ("openai:x=http://127.0.0.1:99999", "openai=https://user:secret@api.example.com",
+                    "anthropic=http://api.anthropic.com", "openai=ftp://x"):
+            with self.assertRaises(SystemExit) as cm:
+                proxy.parse_routes([bad])
+            self.assertNotIn("secret", str(cm.exception))
+        self.assertEqual(proxy.parse_routes(["openai:local=http://127.0.0.1:11434"])["local"][1],
+                         "http://127.0.0.1:11434")
+        proxy.parse_routes(["openai:l=http://localhost:1", "openai:v6=http://[::1]:1"])
+
+    def test_a_terminal_that_stops_reading_never_stalls_the_relay(self):
+        release, shown = threading.Event(), []
+        log = proxy.SignalLog(None, lambda sig: (release.wait(10), shown.append(sig)))
+        t0 = time.monotonic()
+        for i in range(proxy.SignalLog.QUEUE_MAX + 50):
+            log({"i": i})
+        self.assertLess(time.monotonic() - t0, 2.0)          # no call waited on the display
+        self.assertGreater(log.dropped, 0)                   # displays past the bound: dropped
+        release.set()
+        log.drain()
+        self.assertTrue(shown)
+
+    def test_a_bare_log_file_name_is_fine_and_a_busy_port_is_one_line(self):
+        d = tempfile.mkdtemp()
+        here = os.getcwd()
+        try:
+            os.chdir(d)
+            proxy.SignalLog("signals.jsonl")({"x": 1})
+            self.assertTrue(os.path.exists(os.path.join(d, "signals.jsonl")))
+            busy = socket.socket()
+            busy.bind(("127.0.0.1", 0))
+            busy.listen(1)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                rc = proxy.main(["--port", str(busy.getsockname()[1]), "--log", "s.jsonl"])
+            busy.close()
+            self.assertEqual(rc, 2)
+            self.assertEqual(len(err.getvalue().strip().splitlines()), 1, err.getvalue())
+        finally:
+            os.chdir(here)
+            shutil.rmtree(d, ignore_errors=True)
+
+
+class ReaderReview(unittest.TestCase):
+    def test_openai_failures_are_never_ok(self):
+        failed = providers.ResponseReader("openai", "text/event-stream")
+        failed.feed(b'data: {"type":"response.failed","response":{"id":"r","status":"failed",'
+                    b'"error":{"code":"server_error"}}}\n\n')
+        self.assertEqual((failed.close().kind, failed.outcome.reason), ("error", "server_error"))
+        policy = providers.ResponseReader("openai", "text/event-stream")
+        policy.feed(b'data: {"type":"error","code":"content_policy_violation","message":"no"}\n\n')
+        self.assertEqual(policy.close().kind, "filtered")
+
+    def test_a_body_that_would_not_parse_is_unknown_and_mislabeled_streams_are_read(self):
+        r = providers.ResponseReader("openai", "application/json")
+        r.feed(b"<html>bad gateway</html>")
+        self.assertEqual(r.close().kind, "unknown")
+        r = providers.ResponseReader("openai", "text/plain")
+        r.feed(b'data: {"choices":[{"finish_reason":"content_filter"}]}\n\ndata: [DONE]\n\n')
+        self.assertEqual(r.close().kind, "filtered")
+        r = providers.ResponseReader("openai", "application/x-ndjson")
+        r.feed(b'{"id":"a"}\n{"choices":[{"finish_reason":"content_filter"}]}\n')
+        self.assertEqual(r.close().kind, "filtered")
+
+    def test_a_long_event_arriving_in_pieces_is_read_in_linear_time(self):
+        event = b'data: {"type":"message_delta","delta":{"stop_reason":"refusal"},"pad":"' \
+            + b"x" * (8 << 20) + b'"}\n\n'
+        r = providers.ResponseReader("anthropic", "text/event-stream")
+        t0 = time.monotonic()
+        for i in range(0, len(event), 8192):
+            r.feed(event[i:i + 8192])
+        self.assertEqual(r.close().kind, "refusal")
+        self.assertLess(time.monotonic() - t0, 1.5)
+
+    def test_fields_of_an_unexpected_type_never_reach_a_signal(self):
+        r = providers.ResponseReader("anthropic", "application/json")
+        r.feed(json.dumps({"type": "message", "model": ["m"], "id": {"x": 1}, "stop_reason": "refusal",
+                           "stop_details": {"category": ["bio", "chem"]}}).encode())
+        d = r.close().as_dict()
+        self.assertEqual((d["kind"], d["category"], d["model"], d["response_id"]), ("refusal", None, None, None))
+
+
+class WatchReview(unittest.TestCase):
+    def setUp(self):
+        self.out = []
+        self.w = watch.Watcher([], out=self.out.append)
+
+    def test_declines_with_no_session_are_not_counted_as_one_run(self):
+        for client in ("OpenAI/Python", "GeminiCLI/0.9"):
+            self.w.handle({"agent": "proxy", "client": client, "kind": "filtered", "ts": "2026-01-01T00:00:00Z",
+                           "request_id": f"r-{client}"})
+        self.assertFalse(any("decline in this session" in o for o in self.out), self.out)
+
+    def test_one_request_seen_by_the_proxy_and_the_transcript_is_reported_once(self):
+        for agent in ("proxy", "claude-code"):
+            self.w.handle({"agent": agent, "kind": "refusal", "session": "s1", "request_id": "req_9",
+                           "ts": "2026-01-01T00:00:00Z"})
+        self.assertEqual(sum(1 for o in self.out if "REFUSAL" in o), 1)
+
+    def test_a_signal_of_odd_shape_is_shown_or_skipped_never_fatal(self):
+        self.w.handle({"agent": "proxy", "kind": "refusal", "session": ["x"], "request_id": ["r"],
+                       "category": ["bio"], "model": {"m": 1}, "ts": 5})
+        self.assertTrue(self.out)
+
+    def test_json_mode_notifies_too(self):
+        sent, real = [], desktop.notify
+        desktop.notify = lambda title, line, wait_s=0: sent.append(line)
+        try:
+            w = watch.Watcher([], out=lambda s: None, as_json=True, notify=True)
+            w.handle({"agent": "claude-code", "kind": "refusal", "session": "s", "request_id": "r1", "ts": ""})
+        finally:
+            desktop.notify = real
+        self.assertEqual(len(sent), 1)
+
+    def test_a_rewrite_in_place_is_read_again_and_a_huge_read_is_spread_out(self):
+        d = tempfile.mkdtemp()
+        try:
+            p = os.path.join(d, "t.jsonl")
+            with open(p, "w") as fh:
+                fh.write('{"refusal": "r-old"}\n')
+            t = watch.Tail(p, from_end=False, needles=(b"refusal",))
+            self.assertEqual(len(t.lines()), 1)
+            time.sleep(0.01)
+            with open(p, "r+") as fh:                         # same inode, same length or more
+                fh.write('{"refusal": "r-new"}\n{"refusal": "r-more"}\n')
+            got = t.lines()
+            self.assertIn(b'{"refusal": "r-new"}', got)
+            with open(p, "w") as fh:
+                for i in range(2000):
+                    fh.write('{"refusal": "%s"}\n' % ("x" * 500))
+            t = watch.Tail(p, from_end=False, needles=(b"refusal",))
+            t.BUDGET = 100_000
+            sizes = []
+            while True:
+                got = t.lines()
+                if not got:
+                    break
+                sizes.append(sum(len(x) for x in got))
+            self.assertGreater(len(sizes), 5)
+            self.assertLessEqual(max(sizes), 100_000)
+            self.assertEqual(sum(sizes), 2000 * len('{"refusal": "%s"}' % ("x" * 500)))
+        finally:
+            shutil.rmtree(d, ignore_errors=True)

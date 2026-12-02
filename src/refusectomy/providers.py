@@ -31,6 +31,16 @@ GEMINI_RECITATION = {"RECITATION", "IMAGE_RECITATION"}
 # splits at U+2028, U+0085 and friends, which JSON carries unescaped inside strings, so it
 # cut events apart and dropped them.
 _EOL = re.compile(rb"\r\n|\r|\n")
+# OpenAI's codes for a request or output its usage policies blocked.
+OPENAI_POLICY = {"content_filter", "content_policy_violation", "image_content_policy_violation",
+                 "moderation_blocked"}
+
+
+def _short(v) -> str | None:
+    """A field a signal may carry: a short string, as every real API's enums and ids are.
+    Anything else (a list where a string belongs, a dict, a page of text) becomes nothing,
+    so it can never break whatever prints, keys or hashes a signal."""
+    return v if isinstance(v, str) and 0 < len(v) <= 200 else None
 
 
 @dataclass
@@ -58,6 +68,8 @@ class Outcome:
     def as_dict(self) -> dict:
         d = asdict(self)
         d.pop("output_started")
+        for k in ("reason", "category", "model", "response_id"):
+            d[k] = _short(d[k])
         return d
 
 
@@ -111,6 +123,9 @@ def _openai(o: Outcome, ev: dict) -> None:
         o.mark("refusal", "refusal")
     elif t.startswith("response.output_text") or t.startswith("response.function_call"):
         o.output_started = True
+    elif t == "error":                                      # Responses, streamed: code at the top
+        code = ev.get("code") or "error"
+        o.mark("filtered" if code in OPENAI_POLICY else "error", str(code))
     resp = ev.get("response") if isinstance(ev.get("response"), dict) else (
         ev if ev.get("object") == "response" else None)
     if resp:                                                # Responses, body or final event
@@ -125,12 +140,16 @@ def _openai(o: Outcome, ev: dict) -> None:
         inc = resp.get("incomplete_details") if isinstance(resp.get("incomplete_details"), dict) else {}
         if resp.get("status") == "incomplete" and inc.get("reason") == "content_filter":
             o.mark("filtered", "content_filter")
+        elif resp.get("status") == "failed":                # what failed is in response.error
+            err = resp.get("error") if isinstance(resp.get("error"), dict) else {}
+            code = err.get("code") or err.get("type") or "failed"
+            o.mark("filtered" if code in OPENAI_POLICY else "error", str(code))
         else:
             o.finish(resp.get("status"))
     err = ev.get("error")
     if isinstance(err, dict):
         code = err.get("code") or err.get("type") or "error"
-        o.mark("filtered" if code == "content_filter" else "error", str(code))
+        o.mark("filtered" if code in OPENAI_POLICY else "error", str(code))
 
 
 def _gemini(o: Outcome, ev: dict) -> None:
@@ -185,6 +204,7 @@ class ResponseReader:
         self._skip_line = False            # inside a line longer than MAX_EVENT
         self._overflow = False
         self._odd = False                  # an event that parsed but could not be interpreted
+        self._unread = False               # a body that parsed as nothing at all
 
     def feed(self, chunk: bytes) -> None:
         if self._encoded:
@@ -196,9 +216,13 @@ class ResponseReader:
                     self._overflow, self._buf = True, bytearray()
             return
         buf = self._buf
+        # What is pending was scanned already and held no line end -- unless it ends in a
+        # CR, which the next byte may make a CRLF. Rescanning all of it on every chunk was
+        # quadratic in a long line: 28 s for one 16 MB event arriving in 16 KB pieces.
+        resume = max(len(buf) - 1, 0)
         buf += chunk
         start = 0
-        for m in _EOL.finditer(buf):
+        for m in _EOL.finditer(buf, resume):
             if m.group() == b"\r" and m.end() == len(buf):
                 break                      # maybe the first half of a CRLF split across chunks
             self._line(buf, start, m.start())
@@ -238,19 +262,40 @@ class ResponseReader:
         if payload and payload != b"[DONE]":
             self._interpret(payload)
 
-    def _interpret(self, payload: bytes) -> None:
-        """One JSON payload into the outcome. Not JSON: skipped. JSON of a shape no
+    def _interpret(self, payload: bytes) -> bool:
+        """One JSON payload into the outcome; False when it is not JSON. JSON of a shape no
         interpreter expected ("choices": 5, a list where a string belongs, nesting deep
-        enough to recurse out): skipped too, and remembered -- the outcome then ends as
+        enough to recurse out) is skipped, and remembered -- the outcome then ends as
         "unknown" rather than "ok", and the response is never cut short over it."""
         try:
             ev = json.loads(payload.decode("utf-8", "replace"))
         except (ValueError, RecursionError):
-            return
+            return False
         try:
             self._json(ev)
         except Exception:
             self._odd = True
+        return True
+
+    def _body(self, body: bytes) -> None:
+        """A whole non-streamed body: one JSON value -- or, served under another content
+        type, event-stream lines or one JSON value per line. Anything else was not read,
+        so it can never end as "ok"."""
+        if self._interpret(body):
+            return
+        if body.lstrip()[:6].startswith((b"data:", b"event:", b":")):
+            self.sse, self._buf = True, bytearray()
+            self.feed(body)
+            self._finish_sse()
+            return
+        lines = [x for x in body.splitlines() if x.strip()]
+        if not lines or not all([self._interpret(x) for x in lines]):
+            self._unread = True
+
+    def _finish_sse(self) -> None:
+        if self._buf:                      # a last line with no line ending
+            self._line(self._buf, 0, len(self._buf) - (1 if self._buf.endswith(b"\r") else 0))
+        self._dispatch()                   # lenient: a stream cut before its final blank line
 
     def close(self) -> Outcome:
         if self._encoded:
@@ -258,13 +303,13 @@ class ResponseReader:
                 self.outcome.kind, self.outcome.reason = "unknown", "content_encoding"
             return self.outcome
         if self.sse:
-            if self._buf:                  # a last line with no line ending
-                self._line(self._buf, 0, len(self._buf) - (1 if self._buf.endswith(b"\r") else 0))
-            self._dispatch()               # lenient: a stream cut before its final blank line
+            self._finish_sse()
         elif self._buf and not self._overflow:
-            self._interpret(bytes(self._buf))
+            self._body(bytes(self._buf))
         if self._odd and self.outcome.kind == "ok":
             self.outcome.kind, self.outcome.reason = "unknown", "unreadable_event"
+        if self._unread and self.outcome.kind == "ok":
+            self.outcome.kind, self.outcome.reason = "unknown", "unparsed_body"
         if self._overflow and self.outcome.kind == "ok":
             self.outcome.kind = "unknown"
         self._buf = bytearray()

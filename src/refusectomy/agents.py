@@ -54,25 +54,30 @@ def _enum(v) -> str | None:
     return v if isinstance(v, str) and _CODE.match(v) else None
 
 
+def _id(v) -> str | None:
+    """An id a record carries: a string, or nothing."""
+    return v if isinstance(v, str) and v and len(v) <= 200 else None
+
+
 def _claude(rec: dict, path: str) -> list:
     from refusectomy.claude_code import project_of
     t = rec.get("type")
-    base = {"agent": "claude-code", "session": rec.get("sessionId") or "",
-            "project": project_of(path), "ts": rec.get("timestamp") or ""}
+    base = {"agent": "claude-code", "session": _id(rec.get("sessionId")) or "",
+            "project": project_of(path), "ts": _id(rec.get("timestamp")) or ""}
     msg = rec.get("message")
     if t == "assistant" and isinstance(msg, dict) and msg.get("stop_reason") == "refusal":
-        model = rec.get("requestedModel") or msg.get("model") or ""
+        model = _id(rec.get("requestedModel")) or _id(msg.get("model")) or ""
         if model == "<synthetic>":
             return []                      # the harness's own notice, not a response
         sd = msg.get("stop_details") if isinstance(msg.get("stop_details"), dict) else {}
         return [{**base, "kind": "refusal", "category": _enum(sd.get("category")), "model": model,
-                 "request_id": rec.get("requestId"), "subagent": bool(rec.get("isSidechain")),
+                 "request_id": _id(rec.get("requestId")), "subagent": bool(rec.get("isSidechain")),
                  "mid_stream": bool(msg.get("content"))}]
     if t == "system" and str(rec.get("subtype", "")).startswith("model_refusal"):
         fb = rec.get("subtype") == "model_refusal_fallback"
         return [{**base, "kind": "refusal", "category": _enum(rec.get("apiRefusalCategory")),
-                 "model": rec.get("originalModel"), "request_id": rec.get("requestId"),
-                 "warning": True, "fallback": rec.get("fallbackModel") if fb else None}]
+                 "model": _id(rec.get("originalModel")), "request_id": _id(rec.get("requestId")),
+                 "warning": True, "fallback": _id(rec.get("fallbackModel")) if fb else None}]
     return []
 
 

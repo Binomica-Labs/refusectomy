@@ -24,8 +24,11 @@ from __future__ import annotations
 import argparse
 import http.client
 import http.server
+import ipaddress
 import json
 import os
+import queue
+import re
 import socket
 import ssl
 import sys
@@ -66,13 +69,43 @@ class SignalLog:
 
     Readable by its owner only, rotated to `<path>.1` past MAX_BYTES so a proxy left
     running for months cannot fill a disk, and never fatal: a failed write costs that
-    line, not the response the agent is waiting for."""
+    line, not the response the agent is waiting for.
+
+    The callback runs on a thread of its own, fed through a bounded queue. Printing blocks
+    when nothing reads the terminal (a paused one, a pipe nobody drains), and it used to
+    run on the connection's thread under the log's lock: every agent then stalled behind
+    one stuck print. Past QUEUE_MAX waiting signals, a signal's display is dropped, and
+    counted; its line in the log never is."""
     MAX_BYTES = 32 << 20
+    QUEUE_MAX = 1024
 
     def __init__(self, path: str | None, on_signal=None):
         self.path, self.on_signal, self._lock = path, on_signal, threading.Lock()
+        self.dropped = 0
+        self._shown: queue.Queue | None = None
         if path:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
+            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if on_signal:
+            self._shown = queue.Queue(self.QUEUE_MAX)
+            threading.Thread(target=self._show, name="refusectomy-signals", daemon=True).start()
+
+    def _show(self) -> None:
+        while True:
+            sig = self._shown.get()
+            try:
+                self.on_signal(sig)
+            except Exception:
+                pass
+            finally:
+                self._shown.task_done()
+
+    def drain(self, timeout_s: float = 5.0) -> None:
+        """Wait (up to timeout_s) until every signal so far has been shown."""
+        if self._shown is None:
+            return
+        deadline = time.monotonic() + timeout_s
+        while self._shown.unfinished_tasks and time.monotonic() < deadline:
+            time.sleep(0.01)
 
     def __call__(self, sig: dict) -> None:
         line = (json.dumps(sig) + "\n").encode()
@@ -91,11 +124,11 @@ class SignalLog:
                         os.close(fd)
                 except OSError:
                     pass
-            if self.on_signal:
-                try:
-                    self.on_signal(sig)
-                except Exception:
-                    pass
+        if self._shown is not None:
+            try:
+                self._shown.put_nowait(sig)
+            except queue.Full:
+                self.dropped += 1
 
 
 def describe(sig: dict) -> str:
@@ -119,6 +152,26 @@ def describe(sig: dict) -> str:
 
 class _TooLarge(Exception):
     pass
+
+
+class _FinalResponse(http.client.HTTPResponse):
+    """An upstream response with the informational ones before it (102, 103 Early Hints)
+    read past. http.client skips only 100 Continue itself: a 103 was relayed as if it were
+    the answer, with a body that never came, while the real answer was dropped."""
+
+    def _read_status(self):
+        while True:
+            version, status, reason = super()._read_status()
+            if not 100 < status < 200 or status == 101:
+                return version, status, reason
+            for _ in range(100):                 # that response's headers, then a blank line
+                line = self.fp.readline(65537)
+                if len(line) > 65536:
+                    raise http.client.LineTooLong("header line")
+                if line in (b"\r\n", b"\n", b""):
+                    break
+            else:
+                raise http.client.HTTPException("too many headers")
 
 
 class ProxyServer(http.server.ThreadingHTTPServer):
@@ -153,6 +206,11 @@ class ProxyServer(http.server.ThreadingHTTPServer):
         finally:
             self._slots.release()
 
+    def handle_error(self, request, client_address):
+        # One line, never a traceback: what a traceback shows can include a request's path.
+        print(f"refusectomy proxy: a connection failed ({sys.exc_info()[0].__name__})",
+              file=sys.stderr, flush=True)
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -163,12 +221,25 @@ class Handler(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
-        self._relay()
+        self._answered = False
+        try:
+            self._relay()
+        except Exception as e:
+            # Whatever went wrong, the agent gets an answer -- unless one was under way, and
+            # then a broken connection, never a stream that looks complete.
+            self.close_connection = True
+            if not self._answered:
+                try:
+                    self._reply(502, {"error": {"type": "refusectomy_proxy",
+                                                "message": f"proxy error: {type(e).__name__}"}})
+                except OSError:
+                    pass
 
     do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = do_HEAD = do_GET
 
     def _reply(self, status: int, obj: dict) -> None:
         body = json.dumps(obj).encode()
+        self._answered = True
         self.send_response_only(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -263,6 +334,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
         provider, base = route
         up = urllib.parse.urlsplit(base)
         target = up.path.rstrip("/") + "/" + rest
+        if not target.isascii():
+            # A request line carries ASCII; raw bytes past it cannot be sent on unchanged.
+            self.close_connection = True
+            self._reply(400, {"error": {"type": "refusectomy_proxy",
+                                        "message": "request path is not ASCII"}})
+            return self._refuse_unread_body()
         try:
             body = self._body()
         except _TooLarge:
@@ -294,6 +371,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                                                    context=self.server.ssl_context)
             else:
                 conn = http.client.HTTPConnection(up.hostname, up.port, timeout=self.server.timeout_s)
+            conn.response_class = _FinalResponse
             conn.request(self.command, target, body=body, headers=headers)
             resp = conn.getresponse()
         except (OSError, http.client.HTTPException) as e:
@@ -306,13 +384,27 @@ class Handler(http.server.BaseHTTPRequestHandler):
         reader = ResponseReader(provider, resp.getheader("Content-Type", ""),
                                 resp.getheader("Content-Encoding", ""))
         has_body = self.command != "HEAD" and resp.status not in (204, 304) and resp.status >= 200
+        # HTTP/1.0 has no chunked framing: there the body ends where the connection does.
+        chunked = has_body and self.request_version != "HTTP/1.0"
         try:
             try:
+                self._answered = True
                 self.send_response_only(resp.status, resp.reason)
                 for k, v in resp.getheaders():
                     if k.lower() not in HOP:
                         self.send_header(k, v)
-                self.send_header(*(("Transfer-Encoding", "chunked") if has_body else ("Content-Length", "0")))
+                if chunked:
+                    self.send_header("Transfer-Encoding", "chunked")
+                elif has_body:
+                    self.close_connection = True
+                    self.send_header("Connection", "close")
+                elif self.command == "HEAD" or resp.status == 304:
+                    # The length the body would have had, as the upstream gave it.
+                    length = resp.getheader("Content-Length")
+                    if length is not None:
+                        self.send_header("Content-Length", length)
+                elif resp.status != 204:          # a 204 carries no length at all
+                    self.send_header("Content-Length", "0")
                 self.end_headers()
             except OSError:
                 has_body, self.close_connection = False, True      # the client already left
@@ -340,7 +432,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.close_connection = True
                     break
                 try:
-                    self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if data else b"0\r\n\r\n")
+                    if chunked:
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data) if data else b"0\r\n\r\n")
+                    elif data:
+                        self.wfile.write(data)
                     self.wfile.flush()
                 except OSError:
                     self.close_connection = True          # the client left; record what was seen
@@ -355,7 +450,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         except Exception:
             out = reader.outcome
             out.mark("unknown", "reader_error")
-        if resp.status >= 400 and out.kind == "ok":
+        if resp.status >= 400 and out.kind in ("ok", "unknown"):
             out.kind, out.reason = "error", f"http_{resp.status}"
         rid = resp.getheader("request-id") or resp.getheader("x-request-id")
         self._emit(provider, name, rest, resp.status, out, rid, body, t0)
@@ -389,15 +484,38 @@ def parse_routes(specs: list[str]) -> dict:
     routes = dict(DEFAULT_ROUTES)
     for spec in specs:
         name, sep, url = spec.partition("=")
+        # Said back without any credentials it carries: an error message is printed.
+        shown = re.sub(r"//[^/@]*@", "//", spec)
         provider = name.split(":")[0]
         if not sep or provider not in ("anthropic", "openai", "gemini"):
             raise SystemExit(f"--upstream wants PROVIDER=URL or PROVIDER:ROUTE=URL "
-                             f"(provider anthropic|openai|gemini), got {spec!r}")
+                             f"(provider anthropic|openai|gemini), got {shown!r}")
         route = name.split(":")[1] if ":" in name else provider
-        if urllib.parse.urlsplit(url).scheme not in ("https", "http"):
-            raise SystemExit(f"--upstream {spec!r}: need an http(s) URL")
+        u = urllib.parse.urlsplit(url)
+        if u.scheme not in ("https", "http") or not u.hostname:
+            raise SystemExit(f"--upstream {shown!r}: need an http(s) URL")
+        if u.username is not None or u.password is not None:
+            # It would travel in every Host header and print on the banner.
+            raise SystemExit(f"--upstream {shown!r}: no credentials in the URL; the agent sends "
+                             f"its own, in headers, and they pass through unchanged")
+        try:
+            u.port
+        except ValueError:
+            raise SystemExit(f"--upstream {shown!r}: not a valid port") from None
+        if u.scheme == "http" and not _loopback(u.hostname):
+            # Every request carries an API credential: only TLS may take it off this machine.
+            raise SystemExit(f"--upstream {shown!r}: plain http only to this machine; use https")
         routes[route] = (provider, url.rstrip("/"))
     return routes
+
+
+def _loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -427,7 +545,12 @@ def main(argv: list[str] | None = None) -> int:
             if a.notify and sig.get("kind") in ("refusal", "filtered"):
                 notify("refusectomy", line)
 
-    srv = ProxyServer((a.host, a.port), routes, SignalLog(path, show))
+    try:
+        srv = ProxyServer((a.host, a.port), routes, SignalLog(path, show))
+    except OSError as e:
+        print(f"refusectomy proxy: cannot start on {a.host}:{a.port}: {e.strerror or e}",
+              file=sys.stderr)
+        return 2
     base = f"http://{'[' + a.host + ']' if ':' in a.host else a.host}:{srv.server_address[1]}"
     print(f"refusectomy proxy on {base} -- observe-only; signals -> {path}", file=sys.stderr)
     for route, (provider, url) in routes.items():

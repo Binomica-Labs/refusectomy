@@ -10,6 +10,7 @@ profile` has measured them on this machine.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import os
@@ -21,6 +22,11 @@ from datetime import datetime, timezone
 from refusectomy.agents import Agent, registry
 
 DECLINE = {"refusal", "filtered", "recitation"}
+
+
+def _field(v) -> str:
+    """A signal's field for display: a short string, or nothing."""
+    return v if isinstance(v, str) and len(v) <= 200 else ""
 
 
 def _ordinal(n: int) -> str:
@@ -39,21 +45,34 @@ class Tail:
     """New complete lines of a growing file, read in bounded chunks. A partial last line
     waits for its newline. With `needles`, only lines containing one are returned -- the
     rest are skipped without being copied, let alone parsed -- and a line longer than
-    MAX_LINE is dropped rather than buffered whole: memory stays bounded however large
-    the file, or the burst written to it."""
+    MAX_LINE is dropped rather than buffered whole. One call reads at most BUDGET bytes and
+    the next goes on from there, so memory stays bounded however large the file, or the
+    burst written to it."""
     CHUNK = 1 << 20
     MAX_LINE = 64 << 20
+    BUDGET = 32 << 20
 
     def __init__(self, path: str, from_end: bool, needles: tuple | None = None):
         self.path, self.needles = path, needles
         self.rem, self.skipping = bytearray(), False
         self.pos, self.ident, self.mtime, self.due = 0, None, 0.0, 0.0
+        self.mtime_ns, self.tail = 0, b""
         try:
             st = os.stat(path)
             self.pos = st.st_size if from_end else 0
-            self.ident, self.mtime = (st.st_ino, st.st_dev), st.st_mtime
+            self.ident, self.mtime, self.mtime_ns = (st.st_ino, st.st_dev), st.st_mtime, st.st_mtime_ns
+            self.tail = self._sum(self.pos)
         except OSError:
             pass
+
+    def _sum(self, off: int) -> bytes:
+        """A checksum of the 64 bytes before `off`: what a rewrite in place changes."""
+        try:
+            with open(self.path, "rb") as fh:
+                fh.seek(max(0, off - 64))
+                return hashlib.blake2s(fh.read(min(64, off)), digest_size=8).digest()
+        except OSError:
+            return b""
 
     def lines(self) -> list[bytes]:
         try:
@@ -62,9 +81,14 @@ class Tail:
             return []
         self.mtime = st.st_mtime
         ident = (st.st_ino, st.st_dev)
-        if st.st_size < self.pos or (self.ident is not None and ident != self.ident):
+        reset = st.st_size < self.pos or (self.ident is not None and ident != self.ident)
+        if not reset and self.pos and st.st_mtime_ns != self.mtime_ns:
+            # Rewritten in place under the same name and inode, as long or longer than before:
+            # what was read past has changed, so it is all read again.
+            reset = self._sum(self.pos) != self.tail
+        if reset:
             self.pos, self.rem, self.skipping = 0, bytearray(), False    # truncated or replaced
-        self.ident = ident
+        self.ident, self.mtime_ns = ident, st.st_mtime_ns
         if st.st_size == self.pos:
             return []
         out: list[bytes] = []
@@ -74,7 +98,7 @@ class Tail:
             return []
         with fh:
             fh.seek(self.pos)
-            left = st.st_size - self.pos
+            left = min(st.st_size - self.pos, self.BUDGET)
             while left > 0:
                 data = fh.read(min(self.CHUNK, left))
                 if not data:
@@ -82,6 +106,9 @@ class Tail:
                 left -= len(data)
                 self.pos += len(data)
                 self._take(data, out)
+        if self.pos < st.st_size:
+            self.mtime_ns = -1               # more to read: the next call must not skip it
+        self.tail = self._sum(self.pos)
         return out
 
     def _take(self, data: bytes, out: list) -> None:
@@ -161,7 +188,8 @@ class Watcher:
             if tail.due > now:
                 continue
             raws = tail.lines()
-            tail.due = 0.0 if raws or now - tail.mtime < self.HOT_S else now + self.cold_s
+            busy = raws or tail.mtime_ns == -1 or now - tail.mtime < self.HOT_S
+            tail.due = 0.0 if busy else now + self.cold_s
             for raw in raws:
                 try:
                     rec = json.loads(raw)
@@ -177,7 +205,12 @@ class Watcher:
         # a log, which keeps a refused turn ahead of its warning record).
         epoch = datetime.min.replace(tzinfo=timezone.utc)
         found.sort(key=lambda sp: _when(sp[0].get("ts", "")) or epoch)
-        shown = sum(self.handle(sig, path) for sig, path in found)
+        shown = 0
+        for sig, path in found:
+            try:
+                shown += self.handle(sig, path)
+            except Exception:
+                continue                          # one odd signal never stops the watch
         self._excise_pending()
         return shown
 
@@ -210,10 +243,14 @@ class Watcher:
         when = _when(sig.get("ts", ""))
         if self.since and when and when.timestamp() < self.cutoff:
             return 0
-        sess = (sig.get("agent"), sig.get("session"))
+        session = sig.get("session") if isinstance(sig.get("session"), str) else None
+        sess = (sig.get("agent"), session)
         # Keyed by request, not by session: a fork -- Claude Code's own, or a clean copy --
         # repeats its source's history under a new session id, and those are old declines.
-        key = (sig.get("agent"), sig.get("request_id")) if sig.get("request_id") else None
+        # Nor by agent: Claude Code's transcript and the proxy it talks through see the same
+        # request, under the same id.
+        rid = sig.get("request_id")
+        key = rid if isinstance(rid, str) and rid else None
         if key and key in self.seen:
             # The warning record for a refusal already reported: only a fallback is news.
             if sig.get("fallback") and (key, "fallback") not in self.seen:
@@ -226,18 +263,23 @@ class Watcher:
             if sig.get("fallback"):
                 self._remember((key, "fallback"))
         advice = []
-        if sig.get("kind") in DECLINE:
+        if sig.get("kind") in DECLINE and not session:
+            # No session to count in: a proxied client that names none. Run advice across
+            # unrelated clients would be wrong.
+            advice = [self._latch(sig)] if sig.get("fallback") else []
+        elif sig.get("kind") in DECLINE:
             self.declines[sess] += 1
             advice = self._advice(sig, self.declines[sess])
             if self.excise and path and sig.get("agent") == "claude-code" \
                     and f"{os.sep}subagents{os.sep}" not in path:
-                self.pending[path] = sig.get("session")
+                self.pending[path] = session
         self._emit(sig, advice)
         return 1
 
     def _latch(self, sig: dict) -> str:
-        return (f"-> Claude Code moved this session from {sig.get('model') or '?'} to "
-                f"{sig['fallback']} (refusal fallback); it stays there until /clear or /model")
+        return (f"-> Claude Code moved this session from {_field(sig.get('model')) or '?'} to "
+                f"{_field(sig.get('fallback')) or '?'} (refusal fallback); it stays there until "
+                f"/clear or /model")
 
     def _advice(self, sig: dict, n: int) -> list[str]:
         out = [self._latch(sig)] if sig.get("fallback") else []
@@ -254,26 +296,26 @@ class Watcher:
         return out
 
     def _emit(self, sig: dict, advice: list[str]) -> None:
+        if self.notify and sig.get("kind") in DECLINE:
+            from refusectomy import desktop
+            desktop.notify("refusectomy", f"{_field(sig.get('agent'))}: {_field(sig.get('kind'))} "
+                                          f"{_field(sig.get('category') or sig.get('reason'))}".strip())
         if self.as_json:
             self.out(json.dumps(sig))
             return
         when = _when(sig.get("ts", ""))
         clock = when.astimezone().strftime("%H:%M:%S") if when else "--:--:--"
-        where = sig.get("project") or (f"via {sig['client']}" if sig.get("client") else "")
-        bits = [clock, f"{sig.get('agent', '?'):<11}", where, str(sig.get("session") or "")[:8],
-                str(sig.get("kind", "?")).upper(), sig.get("category") or sig.get("reason") or "",
-                sig.get("model") or ""]
+        client = _field(sig.get("client"))
+        where = _field(sig.get("project")) or (f"via {client}" if client else "")
+        bits = [clock, f"{_field(sig.get('agent')) or '?':<11}", where, _field(sig.get("session"))[:8],
+                _field(sig.get("kind")).upper() or "?",
+                _field(sig.get("category")) or _field(sig.get("reason")), _field(sig.get("model"))]
         if sig.get("subagent"):
             bits.append("(subagent)")
-        if sig.get("request_id"):
-            bits.append(str(sig["request_id"]))
+        bits.append(_field(sig.get("request_id")))
         self.out("  ".join(b for b in bits if b))
         for a in advice:
             self.out(f"{'':10}{a}")
-        if self.notify and sig.get("kind") in DECLINE:
-            from refusectomy import desktop
-            desktop.notify("refusectomy", f"{sig.get('agent')}: {sig.get('kind')} "
-                                  f"{sig.get('category') or sig.get('reason') or ''}".strip())
 
 
 def main(argv: list[str] | None = None) -> int:
